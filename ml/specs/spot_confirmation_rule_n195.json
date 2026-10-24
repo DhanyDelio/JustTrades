@@ -1,0 +1,58 @@
+{
+  "rule_version": "1.1.0",
+  "name": "Spot Confirmation Rule N=195 (Pre-Registered)",
+  "created_at_utc": "2026-10-24T17:48:00Z",
+  "last_amended_utc": "2026-10-24T23:05:00Z",
+  "status": "LOCKED",
+  "training_protocol": {
+    "training_dataset": "299 clean resolved rows from frozen snapshot",
+    "snapshot_file": "ml/snapshots/spot_trades_snapshot_20261024.json",
+    "snapshot_sha256": "15b892cf3385123e843afc0ba13c34ad6d6831ec890ca93a04e474deb7d3c4eb",
+    "training_execution": "Model trained strictly once on the 299 clean snapshot rows, frozen, and used to predict the new confirmation pool exactly once."
+  },
+  "primary_hypothesis": {
+    "feature": "btc_momentum",
+    "feature_rule": "closed-candle 4h return (strict close_ts < entry_fill_time)",
+    "expected_direction": "POSITIVE (+)",
+    "role": "MANDATORY_PRIMARY"
+  },
+  "secondary_hypothesis": {
+    "feature": "own_symbol_1d_trend",
+    "feature_rule": "closed-candle 24h own-symbol return (6x4h, strict close_ts < entry_fill_time)",
+    "expected_direction": "POSITIVE (+)",
+    "role": "EXPLORATORY_SECONDARY"
+  },
+  "confirmation_pool": {
+    "filter_condition": "created_at > '2026-10-24T17:01:23Z' AND id > 371",
+    "provenance_exclusion_filter": [
+      "PRICE_GUARD_SL",
+      "UNPROTECTED_SL_BREACH",
+      "UNPROTECTED_TP_BREACH",
+      "OCO_STUCK_MANUAL_RESOLUTION",
+      "EMERGENCY_CLOSED",
+      "RECOVERED_SL_HIT",
+      "STALE_SETUP_CANCELLED"
+    ],
+    "target_resolved_classes": ["TP_HIT", "SL_HIT"]
+  },
+  "decision_gate": {
+    "minimum_resolved_clusters": 75,
+    "effective_n_225_policy": "DESCRIPTIVE_ONLY (Effective N 225 represents only ~30 new clusters; statistical confirmation requires >= 75 new clusters)",
+    "supported_criteria": {
+      "delta_auc_vs_baseline": "> 0.0",
+      "placebo_circular_shift_p_value": "< 0.05 (one-sided)",
+      "time_block_bootstrap_daily_ci_lower": "> 0.0 (minimum 14 daily blocks)"
+    },
+    "failure_handling": {
+      "first_gate_failure": "INCONCLUSIVE (not refuted)",
+      "next_action": "Proceed to the next +75 new clusters (total >= 150 new clusters) with tightened confirmation thresholds: placebo p-value < 0.025 (one-sided) and 97.5% time-block bootstrap CI lower bound > 0.0."
+    },
+    "verdict_logic": "SUPPORTED ONLY IF ALL THREE CRITERIA MET; IF FAILED AT 75 CLUSTERS -> INCONCLUSIVE (NOT REFUTED); PROCEED TO NEXT +75 CLUSTERS WITH TIGHTENED THRESHOLDS (p < 0.025, CI 97.5%)."
+  },
+  "invariance_constraints": {
+    "allow_new_features": false,
+    "allow_hyperparameter_tuning": false,
+    "allow_horizon_variation": false,
+    "base_model": "Pipeline(StandardScaler(), LogisticRegression(C=1.0, class_weight='balanced', random_state=42))"
+  }
+}
