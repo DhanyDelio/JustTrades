@@ -1,8 +1,8 @@
 {
-  "rule_version": "1.1.0",
+  "rule_version": "1.2.0",
   "name": "Spot Confirmation Rule N=195 (Pre-Registered)",
   "created_at_utc": "2026-10-24T17:48:00Z",
-  "last_amended_utc": "2026-10-24T23:05:00Z",
+  "amended_at_utc": "2026-10-26T21:35:00Z",
   "status": "LOCKED",
   "training_protocol": {
     "training_dataset": "299 clean resolved rows from frozen snapshot",
@@ -24,6 +24,10 @@
   },
   "confirmation_pool": {
     "filter_condition": "created_at > '2026-10-24T17:01:23Z' AND id > 371",
+    "target_resolved_classes": [
+      "TP_HIT",
+      "SL_HIT"
+    ],
     "provenance_exclusion_filter": [
       "PRICE_GUARD_SL",
       "UNPROTECTED_SL_BREACH",
@@ -33,7 +37,21 @@
       "RECOVERED_SL_HIT",
       "STALE_SETUP_CANCELLED"
     ],
-    "target_resolved_classes": ["TP_HIT", "SL_HIT"]
+    "strict_protection_contract": {
+      "mandatory_flags": {
+        "oco_placed": true
+      },
+      "excluded_reconciliation_states": [
+        "TP_ONLY",
+        "SL_ONLY",
+        "UNPROTECTED",
+        "EMERGENCY_CLOSED",
+        "UNPROTECTED_SL_BREACH",
+        "UNPROTECTED_TP_BREACH",
+        "RECONCILIATION_REQUIRED"
+      ],
+      "policy": "EXCLUDE ALL rows with oco_placed=False, TP_ONLY, SL_ONLY, or EMERGENCY_CLOSED regardless of win or loss outcome. Only canonical, fully-protected OCO executions are admitted to the confirmation pool."
+    }
   },
   "decision_gate": {
     "minimum_resolved_clusters": 75,
