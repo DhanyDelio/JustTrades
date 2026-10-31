@@ -31,14 +31,18 @@ from pathlib import Path
 import pandas as pd
 
 from ml.confirm_spot_n195 import (
+    RULE_FILE,
     append_confirm_run_log,
     compute_btc_momentum,
     compute_own_symbol_1d_trend,
+    determine_gate_verdict,
+    evaluate_censoring_sensitivity,
     evaluate_confirmation_subset,
     fetch_1m_klines_window,
     fetch_btc_4h_map,
     is_wick_fill_from_1m_klines,
     load_and_verify_frozen_training_set,
+    select_fixed_cluster_cohort,
 )
 
 ROOT = Path(__file__).parent.parent
@@ -190,6 +194,143 @@ class TestConfirmSpotGolden(unittest.TestCase):
             self.assertEqual([p["n_cluster"] for p in parsed], [30, 76, 85])
             self.assertEqual([p["is_formal_evaluation"] for p in parsed], [False, True, False])
 
+    def test_v140_fixed_cluster_cohort_and_90pct_resolution_and_censoring_sensitivity(self) -> None:
+        """
+        Verify Rule v1.4.0:
+          1. Stage 1 = exact first 75 clusters by entry order; Stage 2 = exact first 150 clusters.
+          2. Formal evaluation blocked (< 90% resolved -> PENDING_RESOLUTION, is_formal=False)
+             and does not consume the formal Stage 1 slot.
+          3. Formal evaluation allowed when >= 90% resolved, reporting censored OPEN
+             win/loss sensitivity bounds (all_win vs all_loss).
+        """
+        rule_spec = json.loads(RULE_FILE.read_text())
+        self.assertEqual(rule_spec["rule_version"], "1.4.0")
+        self.assertEqual(rule_spec["decision_gate"]["minimum_cohort_resolution_rate"], 0.90)
+
+        # Build synthetic post-boundary pool of 160 singleton clusters in shuffled order
+        base_ms = 1793000000000
+        rows = []
+        for idx in range(160):
+            # Intentionally reverse ID order vs fill_ms order for two rows to verify sorting by entry_fill_time
+            fill_ms = base_ms + idx * 3600_000
+            rows.append({
+                "id": 400 + idx,
+                "symbol": "BTCUSDT" if idx % 2 == 0 else "ETHUSDT",
+                "created_at": "2026-10-25T00:00:00Z",
+                "correlation_cluster_id": f"cluster_{idx:03d}",
+                "entry_status": "FILLED",
+                "entry_fill_time": fill_ms,
+                "entry_fill_price": 100.0,
+                "sl": 98.0,
+                "tp1": 106.0,
+                "planned_rr": 3.0,
+                "risk_pct": 2.0,
+                "max_loss_usd": 0.24,
+                "realized_pnl_usd": 0.72 if idx % 3 == 0 else -0.24,
+                "zone_touches": 3,
+                "atr_pct_at_entry": 2.1,
+                "zone_type": "T1",
+                "oco_placed": True,
+                "oco_reconciliation_status": "FULLY_PROTECTED",
+                "exit_reason": "TP_HIT" if idx % 3 == 0 else "SL_HIT",
+                # In first 75 clusters (idx 0..74): make 8 OPEN (67/75 = 89.33% < 90%)
+                "exit_status": "OPEN" if (67 <= idx < 75) else ("TP_HIT" if idx % 3 == 0 else "SL_HIT"),
+            })
+        pool_df = pd.DataFrame(rows).sample(frac=1.0, random_state=42).reset_index(drop=True)
+
+        # 1. Stage 1 cohort selection: exact first 75 clusters by entry_fill_time (< 90% resolved)
+        c75_pending = select_fixed_cluster_cohort(pool_df, target_clusters=75, min_resolution_rate=0.90)
+        self.assertEqual(c75_pending["n_clusters"], 75)
+        self.assertEqual(c75_pending["selected_clusters"], [f"cluster_{i:03d}" for i in range(75)])
+        self.assertEqual(c75_pending["n_filled_total"], 75)
+        self.assertEqual(c75_pending["n_resolved"], 67)
+        self.assertEqual(c75_pending["n_censored_open"], 8)
+        self.assertAlmostEqual(c75_pending["resolution_rate"], 67 / 75, places=6)
+        self.assertFalse(c75_pending["resolution_ok"])
+        self.assertEqual(c75_pending["status"], "PENDING_RESOLUTION")
+
+        gate_pending = determine_gate_verdict(
+            n_clusters=75,
+            n_daily_blocks=16,
+            delta_auc=0.08,
+            placebo_p=0.01,
+            ci95_lower=0.02,
+            ci975_lower=0.01,
+            resolution_rate=c75_pending["resolution_rate"],
+            min_resolution_rate=0.90,
+            n_censored_open=c75_pending["n_censored_open"],
+        )
+        self.assertEqual(gate_pending["verdict"], "PENDING_RESOLUTION")
+
+        # 2. Now resolve 3 of the 8 OPEN trades -> 70/75 = 93.33% resolved (>= 90%), 5 censored OPEN
+        pool_df_ready = pool_df.copy()
+        pool_df_ready.loc[pool_df_ready["correlation_cluster_id"].isin(["cluster_067", "cluster_068", "cluster_069"]), "exit_status"] = "SL_HIT"
+        c75_ready = select_fixed_cluster_cohort(pool_df_ready, target_clusters=75, min_resolution_rate=0.90)
+        self.assertTrue(c75_ready["resolution_ok"])
+        self.assertEqual(c75_ready["status"], "READY_FOR_FORMAL_EVAL")
+        self.assertEqual(c75_ready["n_resolved"], 70)
+        self.assertEqual(c75_ready["n_censored_open"], 5)
+
+        # Prepare features on resolved_df and censored_open_df for censoring sensitivity check
+        res_df = c75_ready["resolved_df"].copy()
+        open_df = c75_ready["censored_open_df"].copy()
+        res_df["btc_4h_change_pct"] = 0.25
+        open_df["btc_4h_change_pct"] = -0.15
+        sens = evaluate_censoring_sensitivity(self.dev_df, res_df, open_df)
+        self.assertEqual(sens["n_resolved"], 70)
+        self.assertEqual(sens["n_censored_open"], 5)
+        self.assertEqual(sens["n_total"], 75)
+        self.assertIsNotNone(sens["all_win"])
+        self.assertIsNotNone(sens["all_loss"])
+        self.assertGreater(
+            sens["all_win"]["mean_r_structural_payoff"],
+            sens["all_loss"]["mean_r_structural_payoff"],
+        )
+
+        # 3. Verify Stage 2 selects exact first 150 clusters by entry order
+        c150 = select_fixed_cluster_cohort(pool_df_ready, target_clusters=150, min_resolution_rate=0.90)
+        self.assertEqual(c150["n_clusters"], 150)
+        self.assertEqual(c150["selected_clusters"], [f"cluster_{i:03d}" for i in range(150)])
+        self.assertEqual(c150["n_resolved"], 145)
+        self.assertEqual(c150["n_censored_open"], 5)
+        self.assertTrue(c150["resolution_ok"])
+
+        # 4. Verify run log does NOT consume formal slot on PENDING_RESOLUTION, then locks on >= 90%
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = Path(tmpdir) / "confirm_runs.jsonl"
+            r_pend = append_confirm_run_log(
+                {
+                    "n_rows": 67,
+                    "n_censored_open": 8,
+                    "resolution_rate": 67 / 75,
+                    "n_clusters": 75,
+                    "delta_btc_momentum": 0.08,
+                    "placebo": {"p_value": 0.01},
+                    "gate": gate_pending,
+                },
+                log_path=log_file,
+                timestamp_utc="2026-11-20T00:00:00Z",
+            )
+            self.assertFalse(r_pend["is_formal_evaluation"])
+            self.assertEqual(r_pend["verdict"], "PENDING_RESOLUTION")
+
+            r_formal = append_confirm_run_log(
+                {
+                    "n_rows": 70,
+                    "n_censored_open": 5,
+                    "resolution_rate": 70 / 75,
+                    "n_clusters": 75,
+                    "delta_btc_momentum": 0.08,
+                    "placebo": {"p_value": 0.01},
+                    "gate": {"stage": "STAGE_1_75_CLUSTERS", "verdict": "SUPPORTED"},
+                },
+                log_path=log_file,
+                timestamp_utc="2026-11-22T00:00:00Z",
+            )
+            self.assertTrue(r_formal["is_formal_evaluation"])
+            self.assertEqual(r_formal["verdict"], "SUPPORTED")
+
 
 if __name__ == "__main__":
     unittest.main()
+

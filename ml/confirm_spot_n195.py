@@ -4,7 +4,7 @@ ml/confirm_spot_n195.py
 Pre-Registered Out-of-Sample Confirmation Evaluator for Spot ML (Post-N=195).
 
 Implements the locked confirmation protocol from:
-  - ml/specs/spot_confirmation_rule_n195.json (v1.3.0)
+  - ml/specs/spot_confirmation_rule_n195.json (v1.4.0)
   - ml/specs/spot_frozen_spec_n195.json (v1.1.0)
 
 Core Guarantees:
@@ -13,9 +13,13 @@ Core Guarantees:
    - Extracts the exact 299 clean resolved rows (Effective N = 195 clusters).
    - Trains baseline_v2, baseline_v2 + btc_momentum (Primary), and
      baseline_v2 + own_symbol_1d_trend (Exploratory Secondary) strictly ONCE.
-2. Strict Confirmation Pool Admission:
+2. Strict Confirmation Pool Admission & Fixed Cluster Cohort (v1.4.0):
    - Boundary: id > 371 AND created_at > '2026-10-24T17:01:23Z'.
-   - Target classes: exit_status in {'TP_HIT', 'SL_HIT'}.
+   - Stage 1 cohort = exact first 75 clusters ordered by cluster entry (min(entry_fill_time)).
+   - Stage 2 cohort = exact first 150 clusters ordered by cluster entry (min(entry_fill_time)).
+   - Formal evaluation is permitted ONLY when >= 90% of canonical filled trades inside
+     the fixed cluster cohort are resolved (TP_HIT or SL_HIT); remaining unresolved (OPEN)
+     fills (<= 10%) are reported as censored with win/loss sensitivity bounds.
    - Provenance exclusion: exit_reason not in SPOT_EXCLUDED_EXIT_REASONS.
    - Strict protection contract: oco_placed is True AND oco_reconciliation_status
      not in EXCLUDED_RECONCILIATION_STATES (excludes TP_ONLY, SL_ONLY, UNPROTECTED,
@@ -336,6 +340,283 @@ def filter_confirmation_pool(raw_pool_df: pd.DataFrame) -> tuple[pd.DataFrame, d
     return clean_pool, stats
 
 
+def select_fixed_cluster_cohort(
+    raw_pool_df: pd.DataFrame,
+    target_clusters: int = 75,
+    min_resolution_rate: float = 0.90,
+) -> dict[str, Any]:
+    """
+    Rule v1.4.0 Fixed Cluster Cohort Selector:
+      - Filters post-boundary (id > 371 AND created_at > '2026-10-24T17:01:23Z')
+        canonical OCO filled trades (entry_status == 'FILLED' or entry_fill_time present,
+        oco_placed == True, oco_reconciliation_status not in EXCLUDED_RECONCILIATION_STATES,
+        exit_reason not in SPOT_EXCLUDED_EXIT_REASONS, exit_status in {'TP_HIT', 'SL_HIT', 'OPEN'}).
+      - Orders clusters chronologically by earliest cluster entry fill time:
+        (min(entry_fill_time), min(id_num)).
+      - Selects the exact first `target_clusters` clusters (Stage 1 = 75, Stage 2 = 150).
+      - Checks whether >= 90% of filled trades inside that fixed cluster cohort are resolved
+        (exit_status in {'TP_HIT', 'SL_HIT'}); remaining OPEN trades (<= 10%) are returned
+        as `censored_open_df` for mandatory win/loss sensitivity reporting.
+    """
+    if target_clusters not in (75, 150):
+        raise ValueError(f"target_clusters must be 75 (Stage 1) or 150 (Stage 2), got {target_clusters}")
+
+    if raw_pool_df.empty:
+        empty = raw_pool_df.copy()
+        return {
+            "target_clusters": target_clusters,
+            "n_available_clusters": 0,
+            "n_clusters": 0,
+            "n_filled_total": 0,
+            "n_resolved": 0,
+            "n_censored_open": 0,
+            "resolution_rate": 0.0,
+            "min_resolution_rate": min_resolution_rate,
+            "cohort_complete": False,
+            "resolution_ok": False,
+            "status": "INSUFFICIENT_CLUSTERS",
+            "selected_clusters": [],
+            "cohort_df": empty,
+            "resolved_df": empty,
+            "censored_open_df": empty,
+        }
+
+    df = raw_pool_df.copy()
+    df["created_dt"] = pd.to_datetime(df["created_at"], utc=True, errors="coerce")
+    df["id_num"] = pd.to_numeric(df["id"], errors="coerce").fillna(-1).astype(int)
+    df["fill_ms_num"] = pd.to_numeric(df["entry_fill_time"], errors="coerce")
+
+    # 1. Post-N=195 boundary filter
+    b_mask = (df["id_num"] > BOUNDARY_ID) & (df["created_dt"] > BOUNDARY_CREATED_AT_UTC)
+    df_b = df[b_mask].copy()
+
+    # 2. Filled entry filter (resolved TP_HIT/SL_HIT or still OPEN after fill)
+    if "entry_status" in df_b.columns:
+        filled_mask = (df_b["entry_status"] == "FILLED") | df_b["fill_ms_num"].notna()
+    else:
+        filled_mask = df_b["fill_ms_num"].notna()
+    status_mask = df_b["exit_status"].isin(["TP_HIT", "SL_HIT", "OPEN"])
+    df_filled = df_b[filled_mask & status_mask & df_b["fill_ms_num"].notna()].copy()
+
+    # 3. Provenance & strict canonical OCO protection contract
+    prov_excl = df_filled["exit_reason"].isin(SPOT_EXCLUDED_EXIT_REASONS)
+    df_prov = df_filled[~prov_excl].copy()
+    oco_ok = df_prov["oco_placed"].fillna(False).astype(bool) == True
+    recon_col = df_prov["oco_reconciliation_status"].fillna("").astype(str)
+    recon_ok = ~recon_col.isin(EXCLUDED_RECONCILIATION_STATES)
+    df_canon = df_prov[oco_ok & recon_ok].copy().reset_index(drop=True)
+
+    if df_canon.empty:
+        return {
+            "target_clusters": target_clusters,
+            "n_available_clusters": 0,
+            "n_clusters": 0,
+            "n_filled_total": 0,
+            "n_resolved": 0,
+            "n_censored_open": 0,
+            "resolution_rate": 0.0,
+            "min_resolution_rate": min_resolution_rate,
+            "cohort_complete": False,
+            "resolution_ok": False,
+            "status": "INSUFFICIENT_CLUSTERS",
+            "selected_clusters": [],
+            "cohort_df": df_canon,
+            "resolved_df": df_canon,
+            "censored_open_df": df_canon,
+        }
+
+    df_canon["_group"] = assign_cluster_group(df_canon)
+    df_canon["fill_dt"] = pd.to_datetime(df_canon["fill_ms_num"], unit="ms", utc=True)
+    df_canon["day_block"] = df_canon["fill_dt"].dt.floor("D")
+
+    # 4. Chronological ordering of clusters by earliest entry fill timestamp (tie-breaker min id_num)
+    cluster_order_df = (
+        df_canon.groupby("_group", as_index=False)
+        .agg(min_fill_ms=("fill_ms_num", "min"), min_id=("id_num", "min"))
+        .sort_values(["min_fill_ms", "min_id"], ascending=[True, True])
+        .reset_index(drop=True)
+    )
+    all_ordered_clusters = cluster_order_df["_group"].tolist()
+    n_available = len(all_ordered_clusters)
+    cohort_complete = n_available >= target_clusters
+
+    selected_clusters = all_ordered_clusters[:target_clusters]
+    cohort_df = (
+        df_canon[df_canon["_group"].isin(selected_clusters)]
+        .sort_values(["fill_ms_num", "id_num"], ascending=[True, True])
+        .copy()
+        .reset_index(drop=True)
+    )
+
+    resolved_mask = cohort_df["exit_status"].isin(["TP_HIT", "SL_HIT"])
+    resolved_df = cohort_df[resolved_mask].copy().reset_index(drop=True)
+    if not resolved_df.empty:
+        resolved_df["win"] = (resolved_df["exit_status"] == "TP_HIT").astype(int)
+
+    censored_open_df = cohort_df[~resolved_mask].copy().reset_index(drop=True)
+
+    n_filled_total = len(cohort_df)
+    n_resolved = len(resolved_df)
+    n_censored_open = len(censored_open_df)
+    resolution_rate = float(n_resolved / n_filled_total) if n_filled_total > 0 else 0.0
+    resolution_ok = bool(cohort_complete and (resolution_rate >= min_resolution_rate))
+
+    if not cohort_complete:
+        status = "INSUFFICIENT_CLUSTERS"
+    elif not resolution_ok:
+        status = "PENDING_RESOLUTION"
+    else:
+        status = "READY_FOR_FORMAL_EVAL"
+
+    return {
+        "target_clusters": target_clusters,
+        "n_available_clusters": n_available,
+        "n_clusters": len(selected_clusters),
+        "n_filled_total": n_filled_total,
+        "n_resolved": n_resolved,
+        "n_censored_open": n_censored_open,
+        "resolution_rate": resolution_rate,
+        "min_resolution_rate": min_resolution_rate,
+        "cohort_complete": cohort_complete,
+        "resolution_ok": resolution_ok,
+        "status": status,
+        "selected_clusters": selected_clusters,
+        "cohort_df": cohort_df,
+        "resolved_df": resolved_df,
+        "censored_open_df": censored_open_df,
+    }
+
+
+def _compute_row_r_multiple(row: pd.Series) -> float:
+    """Compute realized R multiple for a resolved trade (realized_pnl_usd / max_loss_usd, fallback structural)."""
+    pnl = pd.to_numeric(row.get("realized_pnl_usd"), errors="coerce")
+    max_loss = pd.to_numeric(row.get("max_loss_usd"), errors="coerce")
+    if pd.notna(pnl) and pd.notna(max_loss) and float(max_loss) > 0:
+        return float(pnl) / float(max_loss)
+    if row.get("exit_status") == "TP_HIT" or int(row.get("win", 0)) == 1:
+        return float(pd.to_numeric(row.get("planned_rr"), errors="coerce") or 2.0)
+    return -1.0
+
+
+def _compute_open_structural_win_r(row: pd.Series) -> float:
+    """Compute winning R multiple for an open trade using structural RR at fill (fallback planned_rr)."""
+    fill_px = pd.to_numeric(row.get("entry_fill_price"), errors="coerce")
+    sl = pd.to_numeric(row.get("sl"), errors="coerce")
+    tp1 = pd.to_numeric(row.get("tp1"), errors="coerce")
+    if pd.notna(fill_px) and pd.notna(sl) and pd.notna(tp1) and float(fill_px - sl) > 0:
+        return float((tp1 - fill_px) / (fill_px - sl))
+    return float(pd.to_numeric(row.get("planned_rr"), errors="coerce") or 2.0)
+
+
+def evaluate_censoring_sensitivity(
+    train_df: pd.DataFrame,
+    resolved_df: pd.DataFrame,
+    censored_open_df: pd.DataFrame,
+) -> dict[str, Any]:
+    """
+    Rule v1.4.0 Censored OPEN Sensitivity Evaluator:
+      For the remaining unresolved (OPEN) filled trades (<= 10%) inside a fixed stage cohort,
+      evaluates win/loss sensitivity across all N = n_resolved + n_censored_open trades:
+        - Scenario ALL_WIN: all censored OPEN rows imputed as TP_HIT (win = 1).
+        - Scenario ALL_LOSS: all censored OPEN rows imputed as SL_HIT (win = 0).
+      Reports both AUC / Delta AUC (+btc_momentum vs baseline_v2) and Mean R bounds.
+    """
+    n_res = len(resolved_df)
+    n_open = len(censored_open_df)
+    n_total = n_res + n_open
+
+    resolved_r = (
+        np.array([_compute_row_r_multiple(r) for _, r in resolved_df.iterrows()], dtype=float)
+        if n_res > 0
+        else np.array([], dtype=float)
+    )
+    resolved_mean_r = float(np.mean(resolved_r)) if n_res > 0 else np.nan
+    win_mask = (resolved_df["win"] == 1).to_numpy() if n_res > 0 else np.array([], dtype=bool)
+    emp_r_win = float(np.mean(resolved_r[win_mask])) if np.any(win_mask) else 3.5
+    emp_r_loss = float(np.mean(resolved_r[~win_mask])) if np.any(~win_mask) else -1.0
+
+    if n_open == 0:
+        return {
+            "n_resolved": n_res,
+            "n_censored_open": 0,
+            "n_total": n_total,
+            "resolved_mean_r": resolved_mean_r,
+            "all_win": None,
+            "all_loss": None,
+        }
+
+    open_struct_r_wins = np.array(
+        [_compute_open_structural_win_r(r) for _, r in censored_open_df.iterrows()], dtype=float
+    )
+
+    # Fit frozen models on train_df strictly once
+    y_train = train_df["win"]
+    X_tr_base = build_X(train_df, [])
+    pipe_base = make_pipe()
+    X_tr_btc = build_X(train_df, ["btc_4h_change_pct"])
+    pipe_btc = make_pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        pipe_base.fit(X_tr_base, y_train)
+        pipe_btc.fit(X_tr_btc, y_train)
+
+    combined_df = pd.concat([resolved_df, censored_open_df], ignore_index=True)
+    X_te_base = align_train_test_X(X_tr_base, build_X(combined_df, []))
+    X_te_btc = align_train_test_X(X_tr_btc, build_X(combined_df, ["btc_4h_change_pct"]))
+    preds_base = pipe_base.predict_proba(X_te_base)[:, 1]
+    preds_btc = pipe_btc.predict_proba(X_te_btc)[:, 1]
+
+    y_res = resolved_df["win"].to_numpy(dtype=int)
+
+    # 1. ALL_WIN scenario (all censored OPEN -> win = 1)
+    y_all_win = np.concatenate([y_res, np.ones(n_open, dtype=int)])
+    if len(np.unique(y_all_win)) >= 2:
+        auc_base_win = float(roc_auc_score(y_all_win, preds_base))
+        auc_btc_win = float(roc_auc_score(y_all_win, preds_btc))
+        delta_win = auc_btc_win - auc_base_win
+    else:
+        auc_base_win, auc_btc_win, delta_win = np.nan, np.nan, np.nan
+
+    mean_r_all_win_emp = float((np.sum(resolved_r) + n_open * emp_r_win) / n_total)
+    mean_r_all_win_struct = float((np.sum(resolved_r) + np.sum(open_struct_r_wins)) / n_total)
+
+    # 2. ALL_LOSS scenario (all censored OPEN -> win = 0)
+    y_all_loss = np.concatenate([y_res, np.zeros(n_open, dtype=int)])
+    if len(np.unique(y_all_loss)) >= 2:
+        auc_base_loss = float(roc_auc_score(y_all_loss, preds_base))
+        auc_btc_loss = float(roc_auc_score(y_all_loss, preds_btc))
+        delta_loss = auc_btc_loss - auc_base_loss
+    else:
+        auc_base_loss, auc_btc_loss, delta_loss = np.nan, np.nan, np.nan
+
+    mean_r_all_loss_emp = float((np.sum(resolved_r) + n_open * emp_r_loss) / n_total)
+    mean_r_all_loss_struct = float((np.sum(resolved_r) - n_open * 1.0) / n_total)
+
+    return {
+        "n_resolved": n_res,
+        "n_censored_open": n_open,
+        "n_total": n_total,
+        "resolved_mean_r": resolved_mean_r,
+        "empirical_r_win_used": emp_r_win,
+        "empirical_r_loss_used": emp_r_loss,
+        "open_mean_structural_r_win": float(np.mean(open_struct_r_wins)),
+        "all_win": {
+            "baseline_v2_auc": auc_base_win,
+            "btc_momentum_auc": auc_btc_win,
+            "delta_btc_momentum": delta_win,
+            "mean_r_empirical_payoff": mean_r_all_win_emp,
+            "mean_r_structural_payoff": mean_r_all_win_struct,
+        },
+        "all_loss": {
+            "baseline_v2_auc": auc_base_loss,
+            "btc_momentum_auc": auc_btc_loss,
+            "delta_btc_momentum": delta_loss,
+            "mean_r_empirical_payoff": mean_r_all_loss_emp,
+            "mean_r_structural_payoff": mean_r_all_loss_struct,
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # Statistical Confirmation Evaluators (Bootstrap & Placebo Circular Shift)
 # ---------------------------------------------------------------------------
@@ -471,14 +752,19 @@ def determine_gate_verdict(
     placebo_p: float,
     ci95_lower: float,
     ci975_lower: float,
+    resolution_rate: float = 1.0,
+    min_resolution_rate: float = 0.90,
+    n_censored_open: int = 0,
 ) -> dict[str, Any]:
     """
-    Evaluate pre-registered decision gate from spot_confirmation_rule_n195.json:
+    Evaluate pre-registered decision gate from spot_confirmation_rule_n195.json (v1.4.0):
       - n_clusters < 75: DESCRIPTIVE_ONLY (e.g., Effective N = 225 policy)
-      - 75 <= n_clusters < 150 (Stage 1):
+      - resolution_rate < min_resolution_rate (0.90): PENDING_RESOLUTION
+        (formal evaluation blocked until >= 90% of filled trades in the fixed cohort resolve)
+      - 75 <= n_clusters < 150 (Stage 1: exact first 75 clusters by entry order):
           delta_auc > 0.0 AND placebo_p < 0.05 AND ci95_lower > 0.0 (with n_daily_blocks >= 14)
-          -> SUPPORTED if all met, else INCONCLUSIVE (proceed to Stage 2 >= 150 clusters)
-      - n_clusters >= 150 (Stage 2 tightened):
+          -> SUPPORTED if all met, else INCONCLUSIVE (proceed to Stage 2 = 150 clusters)
+      - n_clusters >= 150 (Stage 2 tightened: exact first 150 clusters by entry order):
           delta_auc > 0.0 AND placebo_p < 0.025 AND ci975_lower > 0.0 (with n_daily_blocks >= 14)
           -> SUPPORTED if all met, else NOT_SUPPORTED
     """
@@ -486,7 +772,23 @@ def determine_gate_verdict(
         return {
             "stage": "PRE_GATE_DESCRIPTIVE",
             "verdict": "DESCRIPTIVE_ONLY",
+            "resolution_rate": resolution_rate,
+            "n_censored_open": n_censored_open,
             "reason": f"Confirmation pool has {n_clusters} clusters (< 75 minimum required for statistical confirmation).",
+        }
+
+    stage_name = "STAGE_1_75_CLUSTERS" if n_clusters < 150 else "STAGE_2_150_CLUSTERS_TIGHTENED"
+    if resolution_rate < min_resolution_rate:
+        return {
+            "stage": stage_name,
+            "verdict": "PENDING_RESOLUTION",
+            "resolution_rate": resolution_rate,
+            "min_resolution_rate": min_resolution_rate,
+            "n_censored_open": n_censored_open,
+            "reason": (
+                f"Cohort resolution rate is {resolution_rate * 100:.2f}% (< {min_resolution_rate * 100:.1f}% minimum required); "
+                f"{n_censored_open} filled trade(s) remain OPEN."
+            ),
         }
 
     if n_clusters < 150:
@@ -497,7 +799,10 @@ def determine_gate_verdict(
         return {
             "stage": "STAGE_1_75_CLUSTERS",
             "verdict": "SUPPORTED" if all_ok else "INCONCLUSIVE",
+            "resolution_rate": resolution_rate,
+            "n_censored_open": n_censored_open,
             "criteria": {
+                "resolution_rate_ge_90pct": True,
                 "delta_auc_gt_0": c_delta,
                 "placebo_p_lt_005": c_placebo,
                 "daily_ci95_lower_gt_0_and_min_14_days": c_ci,
@@ -505,7 +810,7 @@ def determine_gate_verdict(
             "next_action": (
                 "Hypothesis confirmed."
                 if all_ok
-                else "Proceed to next +75 new clusters (total >= 150) with tightened thresholds (p < 0.025, 97.5% CI lower > 0.0)."
+                else "Proceed to Stage 2 (exact first 150 clusters by entry order, >= 90% resolved) with tightened thresholds (p < 0.025, 97.5% CI lower > 0.0)."
             ),
         }
 
@@ -516,7 +821,10 @@ def determine_gate_verdict(
     return {
         "stage": "STAGE_2_150_CLUSTERS_TIGHTENED",
         "verdict": "SUPPORTED" if all_ok else "NOT_SUPPORTED",
+        "resolution_rate": resolution_rate,
+        "n_censored_open": n_censored_open,
         "criteria": {
+            "resolution_rate_ge_90pct": True,
             "delta_auc_gt_0": c_delta,
             "placebo_p_lt_0025": c_placebo,
             "daily_ci975_lower_gt_0_and_min_14_days": c_ci,
@@ -530,15 +838,32 @@ def evaluate_confirmation_subset(
     pool_df: pd.DataFrame,
     btc_map: dict[int, dict],
     label: str,
+    censored_open_df: pd.DataFrame | None = None,
+    min_resolution_rate: float = 0.90,
 ) -> dict[str, Any]:
-    """Run frozen model training on train_df (299 rows) and evaluate once on pool_df."""
+    """Run frozen model training on train_df (299 rows) and evaluate once on pool_df (with v1.4.0 censoring support)."""
     n_rows = len(pool_df)
-    n_clusters = int(pool_df["_group"].nunique()) if n_rows > 0 else 0
+    n_open = len(censored_open_df) if censored_open_df is not None else 0
+    n_filled_total = n_rows + n_open
+    resolution_rate = float(n_rows / n_filled_total) if n_filled_total > 0 else 1.0
+
+    if censored_open_df is not None and not censored_open_df.empty and n_rows > 0:
+        combined_groups = pd.concat([pool_df["_group"], censored_open_df["_group"]], ignore_index=True)
+        n_clusters = int(combined_groups.nunique())
+    else:
+        n_clusters = int(pool_df["_group"].nunique()) if n_rows > 0 else 0
     n_days = int(pool_df["day_block"].nunique()) if n_rows > 0 else 0
 
     if n_rows == 0 or pool_df["win"].nunique() < 2:
         print(f"\n  [{label}] Insufficient rows/classes for AUC evaluation (N={n_rows}, clusters={n_clusters}).")
-        return {"n_rows": n_rows, "n_clusters": n_clusters, "verdict": "INSUFFICIENT_DATA"}
+        return {
+            "n_rows": n_rows,
+            "n_censored_open": n_open,
+            "n_filled_total": n_filled_total,
+            "resolution_rate": resolution_rate,
+            "n_clusters": n_clusters,
+            "verdict": "INSUFFICIENT_DATA",
+        }
 
     candidates = {
         "baseline_v2": [],
@@ -584,9 +909,19 @@ def evaluate_confirmation_subset(
         placebo_p=placebo_res["p_value"],
         ci95_lower=btc_boot["delta_ci95_lower"],
         ci975_lower=btc_boot["delta_ci975_lower"],
+        resolution_rate=resolution_rate,
+        min_resolution_rate=min_resolution_rate,
+        n_censored_open=n_open,
     )
 
-    print(f"\n  === {label} (N={n_rows} rows, Effective Clusters={n_clusters}, Daily Blocks={n_days}) ===")
+    censoring_sens = None
+    if censored_open_df is not None and not censored_open_df.empty:
+        censoring_sens = evaluate_censoring_sensitivity(train_df, pool_df, censored_open_df)
+
+    print(
+        f"\n  === {label} (Resolved={n_rows}/{n_filled_total} [{resolution_rate*100:.1f}%], "
+        f"Censored OPEN={n_open}, Clusters={n_clusters}, Daily Blocks={n_days}) ==="
+    )
     for c_name in candidates:
         d_val = aucs_dict[c_name] - base_auc
         b_info = daily_boot[c_name]
@@ -600,17 +935,29 @@ def evaluate_confirmation_subset(
         f"95th%={placebo_res['p95']:+.4f}, p={placebo_res['p_value']:.4f} "
         f"({placebo_res['count_ge']}/1000, Rank #{placebo_res['rank']}/1001)"
     )
+    if censoring_sens is not None and censoring_sens.get("all_win") is not None:
+        aw = censoring_sens["all_win"]
+        al = censoring_sens["all_loss"]
+        print(
+            f"    Censoring Sensitivity ({n_open} OPEN):   "
+            f"ALL_WIN -> Delta AUC={aw['delta_btc_momentum']:+.4f}, Mean R(emp)={aw['mean_r_empirical_payoff']:+.4f}R | "
+            f"ALL_LOSS -> Delta AUC={al['delta_btc_momentum']:+.4f}, Mean R(emp)={al['mean_r_empirical_payoff']:+.4f}R"
+        )
     print(f"    Decision Gate Stage:               {gate['stage']}")
     print(f"    Verdict:                           {gate['verdict']} ({gate.get('reason') or gate.get('next_action')})")
 
     return {
         "n_rows": n_rows,
+        "n_censored_open": n_open,
+        "n_filled_total": n_filled_total,
+        "resolution_rate": resolution_rate,
         "n_clusters": n_clusters,
         "n_daily_blocks": n_days,
         "aucs": aucs_dict,
         "delta_btc_momentum": delta_btc,
         "daily_bootstrap": daily_boot,
         "placebo": placebo_res,
+        "censoring_sensitivity": censoring_sens,
         "gate": gate,
     }
 
@@ -635,14 +982,18 @@ def append_confirm_run_log(
 ) -> dict[str, Any]:
     """
     Append an evaluation record to ml/confirm_runs.jsonl (append-only).
-    Rule:
-      - Only the FIRST evaluation reaching >= 75 new clusters is recorded as the
-        official formal Stage 1 evaluation (is_formal_evaluation=True).
+    Rule (v1.4.0):
+      - Stage 1 = exact first 75 clusters by entry order; Stage 2 = exact first 150 clusters.
+      - Formal evaluation requires >= 90% of filled trades in the fixed cohort to be resolved.
+        If resolution_rate < 0.90 (or raw_verdict == 'PENDING_RESOLUTION'), is_formal_evaluation=False
+        and verdict='PENDING_RESOLUTION' (does not consume the formal evaluation slot).
+      - Only the FIRST evaluation reaching >= 75 new clusters with >= 90% resolution is recorded
+        as the official formal Stage 1 evaluation (is_formal_evaluation=True).
       - All subsequent runs in Stage 1 (or any run after Stage 1 is SUPPORTED)
         are marked as descriptive (verdict='DESCRIPTIVE_ONLY', is_formal_evaluation=False).
       - If Stage 1 was INCONCLUSIVE, only the FIRST evaluation reaching >= 150 new
-        clusters is recorded as the official formal Stage 2 evaluation; subsequent
-        runs are marked descriptive.
+        clusters with >= 90% resolution is recorded as the official formal Stage 2 evaluation;
+        subsequent runs are marked descriptive.
     """
     prior_entries: list[dict[str, Any]] = []
     if log_path.exists():
@@ -655,6 +1006,8 @@ def append_confirm_run_log(
                     pass
 
     n_clusters = int(eval_result.get("n_clusters", 0))
+    resolution_rate = float(eval_result.get("resolution_rate", 1.0))
+    n_censored_open = int(eval_result.get("n_censored_open", 0))
     gate = eval_result.get("gate") or {}
     raw_stage = str(gate.get("stage", "PRE_GATE_DESCRIPTIVE"))
     raw_verdict = str(gate.get("verdict", "DESCRIPTIVE_ONLY"))
@@ -672,11 +1025,21 @@ def append_confirm_run_log(
         is_formal = False
         effective_verdict = "DESCRIPTIVE_ONLY"
         run_policy_note = "Pre-gate descriptive run (< 75 new clusters)."
+    elif raw_verdict == "PENDING_RESOLUTION" or resolution_rate < 0.90:
+        is_formal = False
+        effective_verdict = "PENDING_RESOLUTION"
+        run_policy_note = (
+            f"Cohort resolution rate {resolution_rate * 100:.2f}% < 90.0% minimum required "
+            f"({n_censored_open} OPEN trade(s) remaining); formal evaluation deferred."
+        )
     elif n_clusters < 150:
         if prior_stage1_formal is None:
             is_formal = True
             effective_verdict = raw_verdict
-            run_policy_note = "First formal evaluation at >= 75 new clusters (Stage 1)."
+            run_policy_note = (
+                f"First formal evaluation at Stage 1 (75-cluster cohort, "
+                f"resolution={resolution_rate * 100:.1f}%, censored_open={n_censored_open})."
+            )
         else:
             is_formal = False
             effective_verdict = "DESCRIPTIVE_ONLY"
@@ -692,7 +1055,10 @@ def append_confirm_run_log(
         elif prior_stage2_formal is None:
             is_formal = True
             effective_verdict = raw_verdict
-            run_policy_note = "First formal evaluation at >= 150 new clusters (Stage 2 tightened)."
+            run_policy_note = (
+                f"First formal evaluation at Stage 2 (150-cluster cohort tightened, "
+                f"resolution={resolution_rate * 100:.1f}%, censored_open={n_censored_open})."
+            )
         else:
             is_formal = False
             effective_verdict = "DESCRIPTIVE_ONLY"
@@ -707,6 +1073,8 @@ def append_confirm_run_log(
         "timestamp": ts,
         "n_cluster": n_clusters,
         "n_rows": int(eval_result.get("n_rows", 0)),
+        "n_censored_open": n_censored_open,
+        "resolution_rate": round(resolution_rate, 6),
         "stage": raw_stage,
         "is_formal_evaluation": is_formal,
         "verdict": effective_verdict,
@@ -744,6 +1112,13 @@ def main() -> None:
         "--dry-run-check",
         action="store_true",
         help="Verify frozen snapshot SHA-256, rule spec, and training fit without evaluating new data.",
+    )
+    parser.add_argument(
+        "--stage-clusters",
+        type=int,
+        choices=[75, 150],
+        default=75,
+        help="Fixed cluster cohort target (75 for Stage 1, 150 for Stage 2; ordered by cluster entry).",
     )
     parser.add_argument(
         "--skip-wick-sensitivity",
@@ -790,35 +1165,54 @@ def main() -> None:
     rows = payload["data"] if isinstance(payload, dict) and "data" in payload else payload
     raw_pool_df = pd.DataFrame(rows)
 
-    clean_pool, filter_stats = filter_confirmation_pool(raw_pool_df)
-    print(f"\n  Confirmation Pool Admission Summary: {filter_stats}")
+    cohort_info = select_fixed_cluster_cohort(
+        raw_pool_df, target_clusters=args.stage_clusters, min_resolution_rate=0.90
+    )
+    print(
+        f"\n  Fixed Cohort Summary (Target={args.stage_clusters} clusters): "
+        f"available_clusters={cohort_info['n_available_clusters']}, "
+        f"selected_clusters={cohort_info['n_clusters']}, "
+        f"filled_total={cohort_info['n_filled_total']}, "
+        f"resolved={cohort_info['n_resolved']} ({cohort_info['resolution_rate']*100:.2f}%), "
+        f"censored_open={cohort_info['n_censored_open']}, status={cohort_info['status']}"
+    )
 
-    if clean_pool.empty:
-        print("  No eligible confirmation rows admitted under strict protection contract.")
+    cohort_df = cohort_info["cohort_df"]
+    if cohort_df.empty or cohort_info["resolved_df"].empty:
+        print("  No eligible resolved confirmation rows in fixed cohort.")
         return
 
-    for sym in sorted(clean_pool["symbol"].unique()):
+    for sym in sorted(cohort_df["symbol"].unique()):
         if sym not in sym_maps:
             sym_maps[sym] = fetch_symbol_4h_map(sym)
 
-    clean_pool["btc_4h_change_pct"] = [
-        compute_btc_momentum(r["entry_fill_time"], btc_map)[0] for _, r in clean_pool.iterrows()
-    ]
-    clean_pool["own_symbol_1d_return"] = [
-        compute_own_symbol_1d_trend(r["entry_fill_time"], sym_maps.get(r["symbol"], {}), lookback=6)[0]
-        for _, r in clean_pool.iterrows()
-    ]
+    for sub_key in ("resolved_df", "censored_open_df"):
+        sub_df = cohort_info[sub_key]
+        if not sub_df.empty:
+            sub_df["btc_4h_change_pct"] = [
+                compute_btc_momentum(r["entry_fill_time"], btc_map)[0] for _, r in sub_df.iterrows()
+            ]
+            sub_df["own_symbol_1d_return"] = [
+                compute_own_symbol_1d_trend(r["entry_fill_time"], sym_maps.get(r["symbol"], {}), lookback=6)[0]
+                for _, r in sub_df.iterrows()
+            ]
 
-    # Primary Confirmation Evaluation (All Admitted Canonical OCO Rows)
+    clean_pool = cohort_info["resolved_df"]
+    censored_open_df = cohort_info["censored_open_df"]
+
+    # Primary Confirmation Evaluation (Fixed Cohort Resolved + Censored OPEN Sensitivity)
     primary_res = evaluate_confirmation_subset(
         train_df=train_df,
         pool_df=clean_pool,
         btc_map=btc_map,
-        label="PRIMARY CONFIRMATION POOL (ALL CANONICAL OCO ROWS)",
+        label=f"PRIMARY FIXED COHORT (FIRST {args.stage_clusters} CLUSTERS BY ENTRY ORDER)",
+        censored_open_df=censored_open_df,
+        min_resolution_rate=0.90,
     )
     log_entry = append_confirm_run_log(primary_res, log_path=RUN_LOG_FILE)
     print(
         f"  [RUN LOG APPENDED] {RUN_LOG_FILE.name}: n_cluster={log_entry['n_cluster']}, "
+        f"resolution={log_entry['resolution_rate']*100:.1f}%, "
         f"is_formal={log_entry['is_formal_evaluation']}, verdict={log_entry['verdict']}"
     )
 
@@ -834,7 +1228,7 @@ def main() -> None:
 
         clean_pool["is_wick_fill"] = wick_flags
         n_wick = int(clean_pool["is_wick_fill"].sum())
-        print(f"\n  [SECONDARY SENSITIVITY] Tagged {n_wick} / {len(clean_pool)} confirmation rows as wick-fill.")
+        print(f"\n  [SECONDARY SENSITIVITY] Tagged {n_wick} / {len(clean_pool)} resolved cohort rows as wick-fill.")
 
         non_wick_pool = clean_pool[~clean_pool["is_wick_fill"]].copy().reset_index(drop=True)
         evaluate_confirmation_subset(
