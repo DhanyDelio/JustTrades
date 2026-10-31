@@ -46,6 +46,7 @@ import hashlib
 import json
 import sys
 import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,9 @@ SEP = "=" * 78
 RULE_FILE = ROOT / "ml" / "specs" / "spot_confirmation_rule_n195.json"
 FROZEN_SPEC_FILE = ROOT / "ml" / "specs" / "spot_frozen_spec_n195.json"
 SNAPSHOT_FILE = ROOT / "ml" / "snapshots" / "spot_trades_snapshot_20261024.json"
+SNAPSHOT_1M_CACHE_FILE = ROOT / "ml" / "cache" / "spot_1m_fill_klines_n195.json"
+POST_N195_1M_CACHE_DIR = ROOT / "ml" / "cache" / "klines_1m_fills"
+RUN_LOG_FILE = ROOT / "ml" / "confirm_runs.jsonl"
 EXPECTED_SNAPSHOT_SHA256 = "15b892cf3385123e843afc0ba13c34ad6d6831ec890ca93a04e474deb7d3c4eb"
 
 BOUNDARY_ID = 371
@@ -185,8 +189,36 @@ def is_wick_fill_from_1m_klines(entry_fill_ms: int, klines_1m: list[list[Any]]) 
     }
 
 
-def fetch_1m_klines_window(symbol: str, fill_ms: int, client: Any = None) -> list[list[Any]]:
-    """Fetch 1m klines [-2m, +3m] around fill_ms from Testnet client or public Binance vision."""
+_SNAPSHOT_1M_MEM_CACHE: dict[str, Any] | None = None
+
+
+def fetch_1m_klines_window(
+    symbol: str,
+    fill_ms: int,
+    trade_id: int | None = None,
+    client: Any = None,
+) -> list[list[Any]]:
+    """Fetch 1m klines [-2m, +3m] around fill_ms from local cache, Testnet client, or public Binance vision."""
+    global _SNAPSHOT_1M_MEM_CACHE
+    if trade_id is not None:
+        per_trade_cache = POST_N195_1M_CACHE_DIR / f"trade_{int(trade_id)}_{symbol}_{int(fill_ms)}.json"
+        if per_trade_cache.exists():
+            try:
+                rec = json.loads(per_trade_cache.read_text())
+                if rec is not None and "klines" in rec:
+                    return rec["klines"]
+            except Exception:
+                pass
+        if SNAPSHOT_1M_CACHE_FILE.exists():
+            try:
+                if _SNAPSHOT_1M_MEM_CACHE is None:
+                    _SNAPSHOT_1M_MEM_CACHE = json.loads(SNAPSHOT_1M_CACHE_FILE.read_text())
+                rec = _SNAPSHOT_1M_MEM_CACHE.get(str(int(trade_id)))
+                if rec is not None and "klines" in rec:
+                    return rec["klines"]
+            except Exception:
+                pass
+
     candle_open = (int(fill_ms) // 60000) * 60000
     start_ts = candle_open - 2 * 60000
     end_ts = candle_open + 3 * 60000
@@ -584,6 +616,117 @@ def evaluate_confirmation_subset(
 
 
 # ---------------------------------------------------------------------------
+# Append-Only Audit Run Log (ml/confirm_runs.jsonl)
+# ---------------------------------------------------------------------------
+
+def compute_spec_hashes() -> dict[str, str]:
+    """Compute SHA-256 digests of rule spec, frozen spec, and frozen snapshot."""
+    return {
+        "rule_sha256": hashlib.sha256(RULE_FILE.read_bytes()).hexdigest() if RULE_FILE.exists() else "",
+        "frozen_spec_sha256": hashlib.sha256(FROZEN_SPEC_FILE.read_bytes()).hexdigest() if FROZEN_SPEC_FILE.exists() else "",
+        "snapshot_sha256": hashlib.sha256(SNAPSHOT_FILE.read_bytes()).hexdigest() if SNAPSHOT_FILE.exists() else "",
+    }
+
+
+def append_confirm_run_log(
+    eval_result: dict[str, Any],
+    log_path: Path = RUN_LOG_FILE,
+    timestamp_utc: str | None = None,
+) -> dict[str, Any]:
+    """
+    Append an evaluation record to ml/confirm_runs.jsonl (append-only).
+    Rule:
+      - Only the FIRST evaluation reaching >= 75 new clusters is recorded as the
+        official formal Stage 1 evaluation (is_formal_evaluation=True).
+      - All subsequent runs in Stage 1 (or any run after Stage 1 is SUPPORTED)
+        are marked as descriptive (verdict='DESCRIPTIVE_ONLY', is_formal_evaluation=False).
+      - If Stage 1 was INCONCLUSIVE, only the FIRST evaluation reaching >= 150 new
+        clusters is recorded as the official formal Stage 2 evaluation; subsequent
+        runs are marked descriptive.
+    """
+    prior_entries: list[dict[str, Any]] = []
+    if log_path.exists():
+        for line in log_path.read_text().splitlines():
+            line = line.strip()
+            if line:
+                try:
+                    prior_entries.append(json.loads(line))
+                except Exception:
+                    pass
+
+    n_clusters = int(eval_result.get("n_clusters", 0))
+    gate = eval_result.get("gate") or {}
+    raw_stage = str(gate.get("stage", "PRE_GATE_DESCRIPTIVE"))
+    raw_verdict = str(gate.get("verdict", "DESCRIPTIVE_ONLY"))
+
+    prior_stage1_formal = next(
+        (e for e in prior_entries if e.get("stage") == "STAGE_1_75_CLUSTERS" and e.get("is_formal_evaluation") is True),
+        None,
+    )
+    prior_stage2_formal = next(
+        (e for e in prior_entries if e.get("stage") == "STAGE_2_150_CLUSTERS_TIGHTENED" and e.get("is_formal_evaluation") is True),
+        None,
+    )
+
+    if n_clusters < 75:
+        is_formal = False
+        effective_verdict = "DESCRIPTIVE_ONLY"
+        run_policy_note = "Pre-gate descriptive run (< 75 new clusters)."
+    elif n_clusters < 150:
+        if prior_stage1_formal is None:
+            is_formal = True
+            effective_verdict = raw_verdict
+            run_policy_note = "First formal evaluation at >= 75 new clusters (Stage 1)."
+        else:
+            is_formal = False
+            effective_verdict = "DESCRIPTIVE_ONLY"
+            run_policy_note = (
+                f"Subsequent run at Stage 1; formal evaluation already locked at "
+                f"{prior_stage1_formal.get('timestamp')} with verdict={prior_stage1_formal.get('verdict')}."
+            )
+    else:
+        if prior_stage1_formal is not None and prior_stage1_formal.get("verdict") == "SUPPORTED":
+            is_formal = False
+            effective_verdict = "DESCRIPTIVE_ONLY"
+            run_policy_note = "Stage 1 already formally SUPPORTED; subsequent runs are descriptive."
+        elif prior_stage2_formal is None:
+            is_formal = True
+            effective_verdict = raw_verdict
+            run_policy_note = "First formal evaluation at >= 150 new clusters (Stage 2 tightened)."
+        else:
+            is_formal = False
+            effective_verdict = "DESCRIPTIVE_ONLY"
+            run_policy_note = (
+                f"Subsequent run at Stage 2; formal evaluation already locked at "
+                f"{prior_stage2_formal.get('timestamp')} with verdict={prior_stage2_formal.get('verdict')}."
+            )
+
+    hashes = compute_spec_hashes()
+    ts = timestamp_utc or datetime.now(timezone.utc).isoformat()
+    record = {
+        "timestamp": ts,
+        "n_cluster": n_clusters,
+        "n_rows": int(eval_result.get("n_rows", 0)),
+        "stage": raw_stage,
+        "is_formal_evaluation": is_formal,
+        "verdict": effective_verdict,
+        "raw_gate_verdict": raw_verdict,
+        "delta_btc_momentum": eval_result.get("delta_btc_momentum"),
+        "placebo_p_value": (eval_result.get("placebo") or {}).get("p_value"),
+        "spec_hash": hashes["rule_sha256"],
+        "frozen_spec_hash": hashes["frozen_spec_sha256"],
+        "snapshot_hash": hashes["snapshot_sha256"],
+        "note": run_policy_note,
+    }
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+    return record
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -667,18 +810,25 @@ def main() -> None:
     ]
 
     # Primary Confirmation Evaluation (All Admitted Canonical OCO Rows)
-    evaluate_confirmation_subset(
+    primary_res = evaluate_confirmation_subset(
         train_df=train_df,
         pool_df=clean_pool,
         btc_map=btc_map,
         label="PRIMARY CONFIRMATION POOL (ALL CANONICAL OCO ROWS)",
+    )
+    log_entry = append_confirm_run_log(primary_res, log_path=RUN_LOG_FILE)
+    print(
+        f"  [RUN LOG APPENDED] {RUN_LOG_FILE.name}: n_cluster={log_entry['n_cluster']}, "
+        f"is_formal={log_entry['is_formal_evaluation']}, verdict={log_entry['verdict']}"
     )
 
     # Secondary Sensitivity: Wick-Fill Tagging & Non-Wick Subset Evaluation
     if not args.skip_wick_sensitivity:
         wick_flags = []
         for _, r in clean_pool.iterrows():
-            klines_1m = fetch_1m_klines_window(str(r["symbol"]), int(r["entry_fill_time"]))
+            klines_1m = fetch_1m_klines_window(
+                str(r["symbol"]), int(r["entry_fill_time"]), trade_id=int(r["id"])
+            )
             w_info = is_wick_fill_from_1m_klines(int(r["entry_fill_time"]), klines_1m)
             wick_flags.append(w_info["is_wick_fill"])
 
