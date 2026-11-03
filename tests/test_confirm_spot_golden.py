@@ -32,7 +32,9 @@ import pandas as pd
 
 from ml.confirm_spot_n195 import (
     RULE_FILE,
+    SNAPSHOT_1M_CACHE_FILE,
     append_confirm_run_log,
+    classify_mainnet_reproducibility,
     compute_btc_momentum,
     compute_own_symbol_1d_trend,
     determine_gate_verdict,
@@ -40,6 +42,7 @@ from ml.confirm_spot_n195 import (
     evaluate_confirmation_subset,
     fetch_1m_klines_window,
     fetch_btc_4h_map,
+    fetch_mainnet_1m_klines_window,
     is_wick_fill_from_1m_klines,
     load_and_verify_frozen_training_set,
     select_fixed_cluster_cohort,
@@ -74,8 +77,10 @@ class TestConfirmSpotGolden(unittest.TestCase):
         cls.clean_df["fill_dt"] = pd.to_datetime(cls.clean_df["entry_fill_time"], unit="ms", utc=True)
         cls.clean_df["day_block"] = cls.clean_df["fill_dt"].dt.floor("D")
 
-        # Tag wick-fill using locked definition in ml/confirm_spot_n195.py
+        # Tag wick-fill and Mainnet reproducibility using locked definitions in ml/confirm_spot_n195.py
         wick_flags = []
+        wick_statuses = []
+        repro_statuses = []
         for _, r in cls.clean_df.iterrows():
             klines_1m = fetch_1m_klines_window(
                 symbol=str(r["symbol"]),
@@ -84,7 +89,25 @@ class TestConfirmSpotGolden(unittest.TestCase):
             )
             w_res = is_wick_fill_from_1m_klines(int(r["entry_fill_time"]), klines_1m)
             wick_flags.append(w_res["is_wick_fill"])
+            wick_statuses.append(w_res["wick"])
+
+            mn_klines = fetch_mainnet_1m_klines_window(
+                symbol=str(r["symbol"]),
+                fill_ms=int(r["entry_fill_time"]),
+                trade_id=int(r["id"]),
+                window_minutes=2,
+                allow_network=False,
+            )
+            r_res = classify_mainnet_reproducibility(
+                int(r["entry_fill_time"]),
+                float(r["entry_price"]),
+                mn_klines,
+                window_minutes=2,
+            )
+            repro_statuses.append(r_res["repro_status"])
         cls.clean_df["is_wick_fill"] = wick_flags
+        cls.clean_df["wick_status"] = wick_statuses
+        cls.clean_df["mainnet_repro_status"] = repro_statuses
 
         cls.dev_df = (
             cls.clean_df[cls.clean_df["exit_time"] <= CUTOFF_T_EXIT_TIME_MS]
@@ -110,6 +133,7 @@ class TestConfirmSpotGolden(unittest.TestCase):
             label="GOLDEN TEST: FULL HOLDOUT (105 ROWS)",
         )
         self.assertEqual(res_105["n_rows"], 105)
+        self.assertEqual(res_105["n_wick_unknown"], 5)
         self.assertAlmostEqual(res_105["aucs"]["baseline_v2"], 0.5000, places=4)
         self.assertAlmostEqual(res_105["aucs"]["baseline_v2 + btc_momentum"], 0.6152, places=4)
         self.assertAlmostEqual(res_105["delta_btc_momentum"], 0.1152, places=4)
@@ -117,11 +141,16 @@ class TestConfirmSpotGolden(unittest.TestCase):
         self.assertEqual(res_105["placebo"]["count_ge"], 5)
         self.assertEqual(res_105["placebo"]["rank"], 6)
 
-        # 2. Without Wick-Fill (83-row Holdout)
+        # 2. Without Wick-Fill (83-row Holdout: 78 confirmed non-wick + 5 unknown fail-open)
         dev_nw = self.dev_df[~self.dev_df["is_wick_fill"]].copy().reset_index(drop=True)
         hold_nw = self.holdout_df[~self.holdout_df["is_wick_fill"]].copy().reset_index(drop=True)
         self.assertEqual(len(dev_nw), 185)
         self.assertEqual(len(hold_nw), 83)
+        hold_nw_unk_ids = sorted(
+            hold_nw.loc[hold_nw["wick_status"] == "tidak diketahui", "id"].astype(int).tolist()
+        )
+        self.assertEqual(hold_nw_unk_ids, [208, 235, 238, 240, 241])
+        self.assertEqual(int((hold_nw["wick_status"] == "non-wick").sum()), 78)
 
         res_83 = evaluate_confirmation_subset(
             train_df=dev_nw,
@@ -130,12 +159,34 @@ class TestConfirmSpotGolden(unittest.TestCase):
             label="GOLDEN TEST: HOLDOUT WITHOUT WICK-FILL (83 ROWS)",
         )
         self.assertEqual(res_83["n_rows"], 83)
+        self.assertEqual(res_83["n_wick_unknown"], 5)
         self.assertAlmostEqual(res_83["aucs"]["baseline_v2"], 0.5686, places=4)
         self.assertAlmostEqual(res_83["aucs"]["baseline_v2 + btc_momentum"], 0.6324, places=4)
         self.assertAlmostEqual(res_83["delta_btc_momentum"], 0.0637, places=4)
         self.assertAlmostEqual(res_83["placebo"]["p_value"], 0.0490, places=4)
         self.assertEqual(res_83["placebo"]["count_ge"], 49)
         self.assertEqual(res_83["placebo"]["rank"], 47)
+
+        # 3. Mainnet Reproducible-Only (78-row Holdout, 13 positives)
+        hold_repro = (
+            self.holdout_df[self.holdout_df["mainnet_repro_status"] == "reproducible"]
+            .copy()
+            .reset_index(drop=True)
+        )
+        self.assertEqual(len(hold_repro), 78)
+        self.assertEqual(int(hold_repro["win"].sum()), 13)
+        res_78 = evaluate_confirmation_subset(
+            train_df=self.dev_df,
+            pool_df=hold_repro,
+            btc_map=self.btc_map,
+            label="GOLDEN TEST: HOLDOUT MAINNET REPRODUCIBLE ONLY (78 ROWS)",
+        )
+        self.assertEqual(res_78["n_rows"], 78)
+        self.assertEqual(res_78["n_wick_unknown"], 3)
+        self.assertAlmostEqual(res_78["aucs"]["baseline_v2"], 0.5822, places=4)
+        self.assertAlmostEqual(res_78["aucs"]["baseline_v2 + btc_momentum"], 0.5870, places=4)
+        self.assertAlmostEqual(res_78["delta_btc_momentum"], 0.0047, places=4)
+        self.assertAlmostEqual(res_78["placebo"]["p_value"], 0.3930, places=4)
 
     def test_append_only_run_log_first_formal_only_rule(self) -> None:
         """Verify append-only JSONL log marks only the first >=75 cluster evaluation as formal."""
@@ -161,6 +212,7 @@ class TestConfirmSpotGolden(unittest.TestCase):
             r2 = append_confirm_run_log(
                 {
                     "n_rows": 110,
+                    "n_wick_unknown": 3,
                     "n_clusters": 76,
                     "delta_btc_momentum": 0.09,
                     "placebo": {"p_value": 0.015},
@@ -171,6 +223,7 @@ class TestConfirmSpotGolden(unittest.TestCase):
             )
             self.assertTrue(r2["is_formal_evaluation"])
             self.assertEqual(r2["verdict"], "SUPPORTED")
+            self.assertEqual(r2["n_wick_unknown"], 3)
             self.assertTrue(len(r2["spec_hash"]) == 64)
 
             # 3. Subsequent run at Stage 1 (85 clusters) -> strictly descriptive
@@ -204,8 +257,9 @@ class TestConfirmSpotGolden(unittest.TestCase):
              win/loss sensitivity bounds (all_win vs all_loss).
         """
         rule_spec = json.loads(RULE_FILE.read_text())
-        self.assertEqual(rule_spec["rule_version"], "1.4.0")
+        self.assertEqual(rule_spec["rule_version"], "1.4.1")
         self.assertEqual(rule_spec["decision_gate"]["minimum_cohort_resolution_rate"], 0.90)
+        self.assertIn("mainnet_reproducible_only", rule_spec["secondary_sensitivity"])
 
         # Build synthetic post-boundary pool of 160 singleton clusters in shuffled order
         base_ms = 1793000000000
@@ -329,6 +383,47 @@ class TestConfirmSpotGolden(unittest.TestCase):
             )
             self.assertTrue(r_formal["is_formal_evaluation"])
             self.assertEqual(r_formal["verdict"], "SUPPORTED")
+
+    def test_1m_cache_source_field_and_no_mainnet_fallback_fail_open(self) -> None:
+        """
+        Verify Task 1:
+          1. Every record in ml/cache/spot_1m_fill_klines_n195.json has a 'source' field
+             ('testnet': 116, 'mainnet': 191, 'none': 11).
+          2. Mainnet fallback is removed: fetch_1m_klines_window returns [] for mainnet/none records,
+             and is_wick_fill_from_1m_klines fails open with wick='tidak diketahui' and is_wick_fill=False.
+        """
+        cache_data = json.loads(SNAPSHOT_1M_CACHE_FILE.read_text())
+        self.assertEqual(len(cache_data), 318)
+        sources = [rec.get("source") for rec in cache_data.values()]
+        self.assertTrue(all(s in ("testnet", "mainnet", "none") for s in sources))
+        self.assertEqual(sources.count("testnet"), 116)
+        self.assertEqual(sources.count("mainnet"), 191)
+        self.assertEqual(sources.count("none"), 11)
+
+        # Mainnet record (ID 1) must NOT be used for wick detection -> fail-open 'tidak diketahui'
+        rec_1 = cache_data["1"]
+        self.assertEqual(rec_1["source"], "mainnet")
+        kl_1 = fetch_1m_klines_window(rec_1["symbol"], int(rec_1["fill_ms"]), trade_id=1)
+        self.assertEqual(kl_1, [])
+        w_1 = is_wick_fill_from_1m_klines(int(rec_1["fill_ms"]), kl_1)
+        self.assertEqual(w_1["wick"], "tidak diketahui")
+        self.assertFalse(w_1["is_wick_fill"])
+
+        # Explicit source='mainnet' even with non-empty klines must fail open ('tidak diketahui')
+        w_explicit_mn = is_wick_fill_from_1m_klines(
+            int(rec_1["fill_ms"]), rec_1["klines"], source="mainnet"
+        )
+        self.assertEqual(w_explicit_mn["wick"], "tidak diketahui")
+        self.assertFalse(w_explicit_mn["is_wick_fill"])
+
+        # Testnet wick record (ID 315 ARBUSDT) -> source='testnet', wick='wick', is_wick_fill=True
+        rec_315 = cache_data["315"]
+        self.assertEqual(rec_315["source"], "testnet")
+        kl_315 = fetch_1m_klines_window(rec_315["symbol"], int(rec_315["fill_ms"]), trade_id=315)
+        self.assertEqual(len(kl_315), 6)
+        w_315 = is_wick_fill_from_1m_klines(int(rec_315["fill_ms"]), kl_315, source="testnet")
+        self.assertEqual(w_315["wick"], "wick")
+        self.assertTrue(w_315["is_wick_fill"])
 
 
 if __name__ == "__main__":

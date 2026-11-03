@@ -1,8 +1,8 @@
 {
-  "rule_version": "1.4.0",
+  "rule_version": "1.4.1",
   "name": "Spot Confirmation Rule N=195 (Pre-Registered)",
   "created_at_utc": "2026-10-24T17:48:00Z",
-  "amended_at_utc": "2026-10-31T22:30:00Z",
+  "amended_at_utc": "2026-11-02T23:45:00Z",
   "status": "LOCKED",
   "training_protocol": {
     "training_dataset": "299 clean resolved rows from frozen snapshot",
@@ -79,6 +79,11 @@
       "role": "SECONDARY_SENSITIVITY_ONLY (does not override primary decision gate)",
       "locked_definition": "(max(open, close_prev) - low) / max(open, close_prev) >= 0.03 on the 1m fill candle AND (close_next - low) / (max(open, close_prev) - low) >= 0.50 on the next 1m candle",
       "procedure": "Tag each confirmation-pool row with is_wick_fill using 1m klines around entry_fill_time; after running the primary confirmation evaluation on all eligible confirmation rows, repeat the evaluation (Delta AUC, placebo circular shift p-value, and daily time-block bootstrap CI) on the non-wick subset (is_wick_fill == False) as a diagnostic sensitivity report."
+    },
+    "mainnet_reproducible_only": {
+      "role": "SECONDARY_SENSITIVITY_ONLY (does not override primary decision gate)",
+      "locked_definition": "min(low of 1m Mainnet klines from data-api.binance.vision in [fill_minute - 2m, fill_minute + 2m]) <= entry_price; rows without Mainnet 1m data are classified as 'unknown' (strictly separated and never counted as 'reproducible')",
+      "procedure": "Tag each confirmation-pool row with mainnet_repro_status ('reproducible', 'not_reproducible', 'unknown') using 1m Mainnet klines in [-2m, +2m] around entry_fill_time; after running the primary confirmation evaluation on all eligible confirmation rows, repeat the evaluation (Delta AUC, placebo circular shift p-value, and daily time-block bootstrap CI) on the Mainnet-reproducible subset (mainnet_repro_status == 'reproducible') as a diagnostic sensitivity report."
     }
   },
   "invariance_constraints": {

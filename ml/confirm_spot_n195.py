@@ -79,7 +79,9 @@ RULE_FILE = ROOT / "ml" / "specs" / "spot_confirmation_rule_n195.json"
 FROZEN_SPEC_FILE = ROOT / "ml" / "specs" / "spot_frozen_spec_n195.json"
 SNAPSHOT_FILE = ROOT / "ml" / "snapshots" / "spot_trades_snapshot_20261024.json"
 SNAPSHOT_1M_CACHE_FILE = ROOT / "ml" / "cache" / "spot_1m_fill_klines_n195.json"
+MAINNET_1M_CACHE_FILE = ROOT / "ml" / "cache" / "spot_1m_mainnet_klines_n195.json"
 POST_N195_1M_CACHE_DIR = ROOT / "ml" / "cache" / "klines_1m_fills"
+POST_N195_MAINNET_1M_CACHE_DIR = ROOT / "ml" / "cache" / "klines_1m_mainnet_fills"
 RUN_LOG_FILE = ROOT / "ml" / "confirm_runs.jsonl"
 EXPECTED_SNAPSHOT_SHA256 = "15b892cf3385123e843afc0ba13c34ad6d6831ec890ca93a04e474deb7d3c4eb"
 
@@ -156,14 +158,28 @@ def assign_cluster_group(df: pd.DataFrame) -> pd.Series:
 # Locked Wick-Fill Detector (Secondary Sensitivity)
 # ---------------------------------------------------------------------------
 
-def is_wick_fill_from_1m_klines(entry_fill_ms: int, klines_1m: list[list[Any]]) -> dict[str, Any]:
+def is_wick_fill_from_1m_klines(
+    entry_fill_ms: int,
+    klines_1m: list[list[Any]],
+    source: str = "testnet",
+) -> dict[str, Any]:
     """
-    Evaluate locked wick-fill definition on 1m klines around entry_fill_time:
+    Evaluate locked wick-fill definition on 1m klines around entry_fill_time (Testnet only):
       1) (max(open, close_prev) - low) / max(open, close_prev) >= 0.03 on the 1m fill candle
       2) (close_next - low) / (max(open, close_prev) - low) >= 0.50 on the next 1m candle
+
+    No Mainnet fallback: if `source != "testnet"` or 1m klines are missing/incomplete,
+    fails open (gagal-terbuka) with `wick = "tidak diketahui"` and `is_wick_fill = False`.
     """
-    if not entry_fill_ms or not klines_1m:
-        return {"kline_found": False, "is_wick_fill": False, "drop_pct": np.nan, "rebound_frac": np.nan}
+    if source != "testnet" or not entry_fill_ms or not klines_1m:
+        return {
+            "kline_found": False,
+            "source": source if (entry_fill_ms and klines_1m) else (source if source != "testnet" else "none"),
+            "wick": "tidak diketahui",
+            "is_wick_fill": False,
+            "drop_pct": np.nan,
+            "rebound_frac": np.nan,
+        }
 
     candle_open = (int(entry_fill_ms) // 60000) * 60000
     kmap = {int(k[0]): k for k in klines_1m}
@@ -172,7 +188,14 @@ def is_wick_fill_from_1m_klines(entry_fill_ms: int, klines_1m: list[list[Any]]) 
     c_next = kmap.get(candle_open + 60000)
 
     if not c_prev or not c_fill or not c_next:
-        return {"kline_found": False, "is_wick_fill": False, "drop_pct": np.nan, "rebound_frac": np.nan}
+        return {
+            "kline_found": False,
+            "source": source,
+            "wick": "tidak diketahui",
+            "is_wick_fill": False,
+            "drop_pct": np.nan,
+            "rebound_frac": np.nan,
+        }
 
     open_fill = float(c_fill[1])
     low_fill = float(c_fill[3])
@@ -187,6 +210,8 @@ def is_wick_fill_from_1m_klines(entry_fill_ms: int, klines_1m: list[list[Any]]) 
     is_wick = bool((drop_pct >= 0.03) and (rebound_frac >= 0.50))
     return {
         "kline_found": True,
+        "source": "testnet",
+        "wick": "wick" if is_wick else "non-wick",
         "is_wick_fill": is_wick,
         "drop_pct": drop_pct * 100.0,
         "rebound_frac": rebound_frac * 100.0,
@@ -194,6 +219,7 @@ def is_wick_fill_from_1m_klines(entry_fill_ms: int, klines_1m: list[list[Any]]) 
 
 
 _SNAPSHOT_1M_MEM_CACHE: dict[str, Any] | None = None
+_MAINNET_1M_MEM_CACHE: dict[str, Any] | None = None
 
 
 def fetch_1m_klines_window(
@@ -202,15 +228,20 @@ def fetch_1m_klines_window(
     trade_id: int | None = None,
     client: Any = None,
 ) -> list[list[Any]]:
-    """Fetch 1m klines [-2m, +3m] around fill_ms from local cache, Testnet client, or public Binance vision."""
+    """
+    Fetch 1m klines [-2m, +3m] around fill_ms strictly from local Testnet cache
+    or Binance Spot Testnet client. Mainnet fallback is prohibited; if cache entry
+    has `source != 'testnet'`, returns `[]` so wick evaluation fails open ('tidak diketahui').
+    """
     global _SNAPSHOT_1M_MEM_CACHE
     if trade_id is not None:
         per_trade_cache = POST_N195_1M_CACHE_DIR / f"trade_{int(trade_id)}_{symbol}_{int(fill_ms)}.json"
         if per_trade_cache.exists():
             try:
                 rec = json.loads(per_trade_cache.read_text())
-                if rec is not None and "klines" in rec:
+                if rec is not None and rec.get("source", "testnet") == "testnet" and "klines" in rec:
                     return rec["klines"]
+                return []
             except Exception:
                 pass
         if SNAPSHOT_1M_CACHE_FILE.exists():
@@ -218,8 +249,10 @@ def fetch_1m_klines_window(
                 if _SNAPSHOT_1M_MEM_CACHE is None:
                     _SNAPSHOT_1M_MEM_CACHE = json.loads(SNAPSHOT_1M_CACHE_FILE.read_text())
                 rec = _SNAPSHOT_1M_MEM_CACHE.get(str(int(trade_id)))
-                if rec is not None and "klines" in rec:
-                    return rec["klines"]
+                if rec is not None:
+                    if rec.get("source") == "testnet" and "klines" in rec:
+                        return rec["klines"]
+                    return []
             except Exception:
                 pass
 
@@ -237,17 +270,127 @@ def fetch_1m_klines_window(
         except Exception:
             pass
 
+    return []
+
+
+def fetch_mainnet_1m_klines_window(
+    symbol: str,
+    fill_ms: int,
+    trade_id: int | None = None,
+    window_minutes: int = 2,
+    allow_network: bool = False,
+) -> list[list[Any]]:
+    """
+    Fetch 1m Mainnet klines [-window_minutes, +window_minutes] around fill_ms
+    from local Mainnet cache (or data-api.binance.vision if allow_network=True).
+    """
+    global _MAINNET_1M_MEM_CACHE, _SNAPSHOT_1M_MEM_CACHE
+    if trade_id is not None:
+        per_trade_mn = POST_N195_MAINNET_1M_CACHE_DIR / f"trade_{int(trade_id)}_{symbol}_{int(fill_ms)}.json"
+        if per_trade_mn.exists():
+            try:
+                rec = json.loads(per_trade_mn.read_text())
+                if rec is not None and "klines" in rec:
+                    return rec["klines"] or []
+            except Exception:
+                pass
+        if MAINNET_1M_CACHE_FILE.exists():
+            try:
+                if _MAINNET_1M_MEM_CACHE is None:
+                    _MAINNET_1M_MEM_CACHE = json.loads(MAINNET_1M_CACHE_FILE.read_text())
+                rec = _MAINNET_1M_MEM_CACHE.get(str(int(trade_id)))
+                if rec is not None and "klines" in rec:
+                    return rec["klines"] or []
+            except Exception:
+                pass
+        if SNAPSHOT_1M_CACHE_FILE.exists():
+            try:
+                if _SNAPSHOT_1M_MEM_CACHE is None:
+                    _SNAPSHOT_1M_MEM_CACHE = json.loads(SNAPSHOT_1M_CACHE_FILE.read_text())
+                rec = _SNAPSHOT_1M_MEM_CACHE.get(str(int(trade_id)))
+                if rec is not None and rec.get("source") == "mainnet" and "klines" in rec:
+                    return rec["klines"] or []
+            except Exception:
+                pass
+
+    if not allow_network:
+        return []
+
+    candle_open = (int(fill_ms) // 60000) * 60000
+    start_ts = candle_open - int(window_minutes) * 60000
+    end_ts = candle_open + int(window_minutes) * 60000
+    limit = 2 * int(window_minutes) + 5
     try:
-        url = (
-            f"https://data-api.binance.vision/api/v3/klines"
-            f"?symbol={symbol}&interval=1m&startTime={start_ts}&endTime={end_ts}&limit=10"
+        r = requests.get(
+            "https://data-api.binance.vision/api/v3/klines",
+            params={
+                "symbol": symbol,
+                "interval": "1m",
+                "startTime": start_ts,
+                "endTime": end_ts,
+                "limit": limit,
+            },
+            timeout=10,
         )
-        r = requests.get(url, timeout=10)
         if r.status_code == 200:
-            return r.json()
+            data = r.json()
+            if isinstance(data, list):
+                return data
     except Exception:
         pass
     return []
+
+
+def classify_mainnet_reproducibility(
+    entry_fill_ms: int,
+    entry_price: float,
+    mainnet_klines: list[list[Any]],
+    window_minutes: int = 2,
+) -> dict[str, Any]:
+    """
+    Evaluate locked Mainnet reproducibility definition (Rule v1.4.1 secondary sensitivity):
+      - Window: [candle_open - window_minutes*60s, candle_open + window_minutes*60s] inclusive.
+      - If no Mainnet 1m klines exist in the window: status = 'unknown' (never counted as 'reproducible').
+      - Else let min_low = min(low of 1m candles in window):
+          * min_low <= entry_price -> 'reproducible'
+          * min_low >  entry_price -> 'not_reproducible'
+    """
+    candle_open = (int(entry_fill_ms) // 60000) * 60000
+    w_ms = int(window_minutes) * 60000
+    window_candles = [
+        k for k in (mainnet_klines or [])
+        if (candle_open - w_ms) <= int(k[0]) <= (candle_open + w_ms)
+    ]
+    if not window_candles:
+        return {
+            "repro_status": "unknown",
+            "is_mainnet_reproducible": False,
+            "min_low_mainnet": np.nan,
+            "low_minus_entry_pct": np.nan,
+            "distance_bucket": "unknown",
+            "n_window_candles": 0,
+        }
+
+    min_low = float(min(float(k[3]) for k in window_candles))
+    ep = float(entry_price)
+    diff_pct = ((min_low - ep) / ep * 100.0) if ep > 0 else np.nan
+    is_repro = bool(min_low <= ep)
+    if is_repro:
+        bucket = "reproducible"
+    elif diff_pct < 1.0:
+        bucket = "<1%"
+    elif diff_pct <= 3.0:
+        bucket = "1-3%"
+    else:
+        bucket = ">3%"
+    return {
+        "repro_status": "reproducible" if is_repro else "not_reproducible",
+        "is_mainnet_reproducible": is_repro,
+        "min_low_mainnet": min_low,
+        "low_minus_entry_pct": diff_pct,
+        "distance_bucket": bucket,
+        "n_window_candles": len(window_candles),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -854,6 +997,24 @@ def evaluate_confirmation_subset(
         n_clusters = int(pool_df["_group"].nunique()) if n_rows > 0 else 0
     n_days = int(pool_df["day_block"].nunique()) if n_rows > 0 else 0
 
+    if n_rows > 0:
+        if "wick_status" in pool_df.columns:
+            n_wick_unknown = int((pool_df["wick_status"] == "tidak diketahui").sum())
+        else:
+            unk_count = 0
+            for _, r in pool_df.iterrows():
+                kl_1m = fetch_1m_klines_window(
+                    symbol=str(r["symbol"]),
+                    fill_ms=int(r["entry_fill_time"]),
+                    trade_id=int(r["id"]) if pd.notna(r.get("id")) else None,
+                )
+                w_info = is_wick_fill_from_1m_klines(int(r["entry_fill_time"]), kl_1m)
+                if w_info["wick"] == "tidak diketahui":
+                    unk_count += 1
+            n_wick_unknown = unk_count
+    else:
+        n_wick_unknown = 0
+
     if n_rows == 0 or pool_df["win"].nunique() < 2:
         print(f"\n  [{label}] Insufficient rows/classes for AUC evaluation (N={n_rows}, clusters={n_clusters}).")
         return {
@@ -861,6 +1022,7 @@ def evaluate_confirmation_subset(
             "n_censored_open": n_open,
             "n_filled_total": n_filled_total,
             "resolution_rate": resolution_rate,
+            "n_wick_unknown": n_wick_unknown,
             "n_clusters": n_clusters,
             "verdict": "INSUFFICIENT_DATA",
         }
@@ -920,7 +1082,7 @@ def evaluate_confirmation_subset(
 
     print(
         f"\n  === {label} (Resolved={n_rows}/{n_filled_total} [{resolution_rate*100:.1f}%], "
-        f"Censored OPEN={n_open}, Clusters={n_clusters}, Daily Blocks={n_days}) ==="
+        f"Censored OPEN={n_open}, Wick Unknown={n_wick_unknown}, Clusters={n_clusters}, Daily Blocks={n_days}) ==="
     )
     for c_name in candidates:
         d_val = aucs_dict[c_name] - base_auc
@@ -943,6 +1105,7 @@ def evaluate_confirmation_subset(
             f"ALL_WIN -> Delta AUC={aw['delta_btc_momentum']:+.4f}, Mean R(emp)={aw['mean_r_empirical_payoff']:+.4f}R | "
             f"ALL_LOSS -> Delta AUC={al['delta_btc_momentum']:+.4f}, Mean R(emp)={al['mean_r_empirical_payoff']:+.4f}R"
         )
+    print(f"    Wick-Fill Unknown (gagal-terbuka): {n_wick_unknown} / {n_rows}")
     print(f"    Decision Gate Stage:               {gate['stage']}")
     print(f"    Verdict:                           {gate['verdict']} ({gate.get('reason') or gate.get('next_action')})")
 
@@ -951,6 +1114,7 @@ def evaluate_confirmation_subset(
         "n_censored_open": n_open,
         "n_filled_total": n_filled_total,
         "resolution_rate": resolution_rate,
+        "n_wick_unknown": n_wick_unknown,
         "n_clusters": n_clusters,
         "n_daily_blocks": n_days,
         "aucs": aucs_dict,
@@ -1008,6 +1172,7 @@ def append_confirm_run_log(
     n_clusters = int(eval_result.get("n_clusters", 0))
     resolution_rate = float(eval_result.get("resolution_rate", 1.0))
     n_censored_open = int(eval_result.get("n_censored_open", 0))
+    n_wick_unknown = int(eval_result.get("n_wick_unknown", 0))
     gate = eval_result.get("gate") or {}
     raw_stage = str(gate.get("stage", "PRE_GATE_DESCRIPTIVE"))
     raw_verdict = str(gate.get("verdict", "DESCRIPTIVE_ONLY"))
@@ -1074,6 +1239,7 @@ def append_confirm_run_log(
         "n_cluster": n_clusters,
         "n_rows": int(eval_result.get("n_rows", 0)),
         "n_censored_open": n_censored_open,
+        "n_wick_unknown": n_wick_unknown,
         "resolution_rate": round(resolution_rate, 6),
         "stage": raw_stage,
         "is_formal_evaluation": is_formal,
@@ -1200,6 +1366,18 @@ def main() -> None:
     clean_pool = cohort_info["resolved_df"]
     censored_open_df = cohort_info["censored_open_df"]
 
+    wick_flags = []
+    wick_statuses = []
+    for _, r in clean_pool.iterrows():
+        klines_1m = fetch_1m_klines_window(
+            str(r["symbol"]), int(r["entry_fill_time"]), trade_id=int(r["id"])
+        )
+        w_info = is_wick_fill_from_1m_klines(int(r["entry_fill_time"]), klines_1m)
+        wick_flags.append(w_info["is_wick_fill"])
+        wick_statuses.append(w_info["wick"])
+    clean_pool["is_wick_fill"] = wick_flags
+    clean_pool["wick_status"] = wick_statuses
+
     # Primary Confirmation Evaluation (Fixed Cohort Resolved + Censored OPEN Sensitivity)
     primary_res = evaluate_confirmation_subset(
         train_df=train_df,
@@ -1213,22 +1391,18 @@ def main() -> None:
     print(
         f"  [RUN LOG APPENDED] {RUN_LOG_FILE.name}: n_cluster={log_entry['n_cluster']}, "
         f"resolution={log_entry['resolution_rate']*100:.1f}%, "
+        f"n_wick_unknown={log_entry['n_wick_unknown']}, "
         f"is_formal={log_entry['is_formal_evaluation']}, verdict={log_entry['verdict']}"
     )
 
     # Secondary Sensitivity: Wick-Fill Tagging & Non-Wick Subset Evaluation
     if not args.skip_wick_sensitivity:
-        wick_flags = []
-        for _, r in clean_pool.iterrows():
-            klines_1m = fetch_1m_klines_window(
-                str(r["symbol"]), int(r["entry_fill_time"]), trade_id=int(r["id"])
-            )
-            w_info = is_wick_fill_from_1m_klines(int(r["entry_fill_time"]), klines_1m)
-            wick_flags.append(w_info["is_wick_fill"])
-
-        clean_pool["is_wick_fill"] = wick_flags
         n_wick = int(clean_pool["is_wick_fill"].sum())
-        print(f"\n  [SECONDARY SENSITIVITY] Tagged {n_wick} / {len(clean_pool)} resolved cohort rows as wick-fill.")
+        n_wick_unk = int((clean_pool["wick_status"] == "tidak diketahui").sum())
+        print(
+            f"\n  [SECONDARY SENSITIVITY 1: WICK-FILL EXCLUSION] Tagged {n_wick} / {len(clean_pool)} resolved cohort rows as wick-fill "
+            f"(n_wick_unknown={n_wick_unk})."
+        )
 
         non_wick_pool = clean_pool[~clean_pool["is_wick_fill"]].copy().reset_index(drop=True)
         evaluate_confirmation_subset(
@@ -1236,6 +1410,40 @@ def main() -> None:
             pool_df=non_wick_pool,
             btc_map=btc_map,
             label="SECONDARY SENSITIVITY (WITHOUT WICK-FILL ROWS)",
+        )
+
+        repro_statuses = []
+        for _, r in clean_pool.iterrows():
+            mn_klines = fetch_mainnet_1m_klines_window(
+                str(r["symbol"]),
+                int(r["entry_fill_time"]),
+                trade_id=int(r["id"]),
+                window_minutes=2,
+                allow_network=True,
+            )
+            r_info = classify_mainnet_reproducibility(
+                int(r["entry_fill_time"]),
+                float(r["entry_price"]),
+                mn_klines,
+                window_minutes=2,
+            )
+            repro_statuses.append(r_info["repro_status"])
+
+        clean_pool["mainnet_repro_status"] = repro_statuses
+        n_repro = int((clean_pool["mainnet_repro_status"] == "reproducible").sum())
+        n_not_repro = int((clean_pool["mainnet_repro_status"] == "not_reproducible").sum())
+        n_repro_unk = int((clean_pool["mainnet_repro_status"] == "unknown").sum())
+        print(
+            f"\n  [SECONDARY SENSITIVITY 2: MAINNET REPRODUCIBLE ONLY] "
+            f"reproducible={n_repro}/{len(clean_pool)}, not_reproducible={n_not_repro}, unknown={n_repro_unk}."
+        )
+
+        repro_pool = clean_pool[clean_pool["mainnet_repro_status"] == "reproducible"].copy().reset_index(drop=True)
+        evaluate_confirmation_subset(
+            train_df=train_df,
+            pool_df=repro_pool,
+            btc_map=btc_map,
+            label="SECONDARY SENSITIVITY (MAINNET REPRODUCIBLE ONLY)",
         )
 
 
