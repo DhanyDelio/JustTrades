@@ -1075,9 +1075,10 @@ class TokocryptoClient:
         Query a single order by orderId (SIGNED GET).
         Maps to GET /open/v1/orders/detail.
 
-        Returns the 'data' sub-dict from the response.
+        Returns the 'data' sub-dict from the response (preserving all exchange fields
+        including cfxFee, taxFee, and taxFeeAsset).
         Raises TokocryptoAPIError (code -2013) if orderId not found.
-        Raises TokocryptoMalformedResponseError if 'data' is absent.
+        Raises TokocryptoMalformedResponseError if 'data' is absent or not a dict.
         """
         resp = self._signed_get(
             "/open/v1/orders/detail",
@@ -1087,11 +1088,203 @@ class TokocryptoClient:
             },
         )
         data = resp.get("data")
-        if data is None:
+        if data is None or not isinstance(data, dict):
             raise TokocryptoMalformedResponseError(
-                f"get_order_detail({symbol}, {order_id}): 'data' field missing in response"
+                f"get_order_detail({symbol}, {order_id}): 'data' field missing or invalid in response"
             )
         return data
+
+    def get_order_trades(
+        self,
+        symbol: str,
+        order_id: str | int | None = None,
+        start_time: int | None = None,
+        end_time: int | None = None,
+        from_id: int | str | None = None,
+        direct: str | None = None,
+        limit: int = 500,
+    ) -> list[dict]:
+        """
+        Query account trade/fill history for a symbol (SIGNED GET /open/v1/orders/trades).
+
+        Parameters:
+            symbol     : Required symbol (e.g. "SCR_IDR").
+            order_id   : Optional orderId to filter fills belonging to a specific order.
+            start_time : Optional start timestamp (ms).
+            end_time   : Optional end timestamp (ms).
+            from_id    : Optional tradeId cursor for pagination (requires direct='prev'|'next').
+            direct     : Optional pagination direction ('prev' or 'next').
+            limit      : Optional page size (default 500, clamped to 1..1000).
+
+        Fail-closed:
+            - Raises ValueError if symbol is empty or if from_id is set without valid direct.
+            - Raises TokocryptoMalformedResponseError if response envelope or list format is invalid,
+              or if any item is not a dict or lacks orderId when filtering by order_id.
+        """
+        if not symbol or not str(symbol).strip():
+            raise ValueError("get_order_trades: symbol is required")
+
+        norm_sym = self.normalize_symbol(symbol)
+        params: dict[str, str | int] = {"symbol": norm_sym}
+
+        if order_id is not None and str(order_id).strip():
+            params["orderId"] = str(order_id).strip()
+        if start_time is not None:
+            params["startTime"] = int(start_time)
+        if end_time is not None:
+            params["endTime"] = int(end_time)
+        if from_id is not None and str(from_id).strip():
+            if direct not in ("prev", "next"):
+                raise ValueError(
+                    "get_order_trades: 'direct' must be 'prev' or 'next' when 'from_id' is specified"
+                )
+            params["fromId"] = str(from_id).strip()
+            params["direct"] = direct
+        elif direct is not None:
+            if direct not in ("prev", "next"):
+                raise ValueError("get_order_trades: 'direct' must be 'prev' or 'next'")
+            params["direct"] = direct
+
+        if limit is not None:
+            clamped_limit = max(1, min(int(limit), 1000))
+            params["limit"] = clamped_limit
+
+        resp = self._signed_get("/open/v1/orders/trades", params)
+        trades = self._extract_data_list(resp, context="get_order_trades")
+
+        target_oid = str(order_id).strip() if (order_id is not None and str(order_id).strip()) else None
+        filtered: list[dict] = []
+        for idx, item in enumerate(trades):
+            if not isinstance(item, dict):
+                raise TokocryptoMalformedResponseError(
+                    f"get_order_trades: expected trade dict at index {idx}, got {type(item).__name__}"
+                )
+            if target_oid is not None:
+                raw_oid = item.get("orderId")
+                if raw_oid is None or not str(raw_oid).strip():
+                    raise TokocryptoMalformedResponseError(
+                        f"get_order_trades: trade item at index {idx} is missing 'orderId'"
+                    )
+                if str(raw_oid).strip() != target_oid:
+                    continue
+            filtered.append(item)
+
+        return filtered
+
+    @staticmethod
+    def _opt_decimal_str(val: Any) -> str | None:
+        if val is None:
+            return None
+        s = str(val).strip()
+        return s if s != "" else None
+
+    @staticmethod
+    def normalize_order_detail(raw: dict) -> dict:
+        """
+        Normalize a raw order dict from GET /open/v1/orders/detail while preserving
+        exact string representations for Decimal arithmetic as well as Tokocrypto-specific
+        regulatory levy and tax fields (cfxFee, taxFee, taxFeeAsset).
+
+        Missing/empty numeric and fee fields stay ``None`` (never coerced to ``"0"``)
+        so fail-closed callers can distinguish an absent fee field from an explicit zero.
+        """
+        if not isinstance(raw, dict):
+            raise TokocryptoMalformedResponseError(
+                f"normalize_order_detail: expected dict, got {type(raw).__name__}"
+            )
+        opt_str = TokocryptoClient._opt_decimal_str
+        tax_asset_raw = raw.get("taxFeeAsset")
+        tax_asset = (
+            None
+            if tax_asset_raw is None or str(tax_asset_raw).strip() == ""
+            else str(tax_asset_raw).strip().upper()
+        )
+        return {
+            "order_id": str(raw.get("orderId") or "").strip(),
+            "client_id": str(raw.get("clientId") or "").strip(),
+            "b_order_id": str(raw.get("bOrderId") or "").strip(),
+            "b_order_list_id": str(
+                raw.get("bOrderListId") or raw.get("orderListId") or ""
+            ).strip(),
+            "symbol": str(raw.get("symbol") or "").strip().upper(),
+            "side": raw.get("side"),
+            "type": raw.get("type"),
+            "status": raw.get("status"),
+            "price_str": opt_str(raw.get("price")),
+            "orig_qty_str": opt_str(raw.get("origQty")),
+            "orig_quote_qty_str": opt_str(raw.get("origQuoteQty")),
+            "executed_qty_str": opt_str(raw.get("executedQty")),
+            "executed_price_str": opt_str(raw.get("executedPrice")),
+            "executed_quote_qty_str": opt_str(raw.get("executedQuoteQty")),
+            "stop_price_str": opt_str(raw.get("stopPrice")),
+            "cfx_fee_str": opt_str(raw.get("cfxFee")),
+            "tax_fee_str": opt_str(raw.get("taxFee")),
+            "tax_fee_asset": tax_asset,
+            "create_time": raw.get("createTime") or raw.get("time"),
+            "raw": raw,
+        }
+
+    @staticmethod
+    def normalize_trade_fill(raw: dict) -> dict:
+        """
+        Normalize a raw trade/fill item from GET /open/v1/orders/trades while preserving
+        exact string representations for Decimal commission & quantity aggregation.
+        """
+        if not isinstance(raw, dict):
+            raise TokocryptoMalformedResponseError(
+                f"normalize_trade_fill: expected dict, got {type(raw).__name__}"
+            )
+        raw_trade_id = raw.get("tradeId")
+        if raw_trade_id is None or str(raw_trade_id).strip() == "":
+            raw_trade_id = raw.get("id")
+        is_buyer_raw = raw.get("isBuyer")
+        if isinstance(is_buyer_raw, bool):
+            is_buyer = is_buyer_raw
+        elif is_buyer_raw is not None and str(is_buyer_raw).strip() in ("1", "true", "True"):
+            is_buyer = True
+        elif is_buyer_raw is not None and str(is_buyer_raw).strip() in ("0", "false", "False"):
+            is_buyer = False
+        else:
+            is_buyer = None
+
+        is_maker_raw = raw.get("isMaker")
+        if isinstance(is_maker_raw, bool):
+            is_maker = is_maker_raw
+        elif is_maker_raw is not None and str(is_maker_raw).strip() in ("1", "true", "True"):
+            is_maker = True
+        elif is_maker_raw is not None and str(is_maker_raw).strip() in ("0", "false", "False"):
+            is_maker = False
+        else:
+            is_maker = None
+
+        opt_str = TokocryptoClient._opt_decimal_str
+        comm_str = opt_str(raw.get("commission"))
+        comm_asset_raw = raw.get("commissionAsset")
+        comm_asset = (
+            None
+            if comm_asset_raw is None or str(comm_asset_raw).strip() == ""
+            else str(comm_asset_raw).strip().upper()
+        )
+
+        tax_amt_str = opt_str(raw.get("taxAmount"))
+        tax_rate_str = opt_str(raw.get("taxRate"))
+
+        return {
+            "trade_id": "" if raw_trade_id is None else str(raw_trade_id).strip(),
+            "order_id": "" if raw.get("orderId") is None else str(raw.get("orderId")).strip(),
+            "symbol": str(raw.get("symbol") or "").strip().upper(),
+            "price_str": opt_str(raw.get("price")),
+            "qty_str": opt_str(raw.get("qty")),
+            "quote_qty_str": opt_str(raw.get("quoteQty")),
+            "commission_str": comm_str,
+            "commission_asset": comm_asset,
+            "tax_amount_str": tax_amt_str,
+            "tax_rate_str": tax_rate_str,
+            "is_buyer": is_buyer,
+            "is_maker": is_maker,
+            "time": raw.get("time"),
+            "raw": raw,
+        }
 
     def get_open_orders(self, symbol: str | None = None) -> list[dict]:
         """

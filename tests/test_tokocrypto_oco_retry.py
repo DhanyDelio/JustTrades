@@ -141,6 +141,23 @@ class TestDatabaseUpdateVerification(unittest.TestCase):
             update_tokocrypto_by_order_id("918969910", {"oco_state": "EXECUTING"})
 
 
+def _mock_claim_ok(entry_order_id, claim_token, **_kwargs):
+    return {
+        "status": "CLAIMED",
+        "entry_order_id": entry_order_id,
+        "claim_token": claim_token,
+    }
+
+
+def _mock_finalize_ok(entry_order_id, claim_token, next_oco_state, **_kwargs):
+    return {
+        "status": "FINALIZED",
+        "entry_order_id": entry_order_id,
+        "oco_state": next_oco_state,
+        "claim_token": claim_token,
+    }
+
+
 class TestTokocryptoOcoRetry(unittest.TestCase):
 
     def setUp(self):
@@ -154,6 +171,21 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
         self.mock_client = MagicMock(spec=TokocryptoClient)
         self.mock_client.normalize_symbol = lambda s: s
         self.mock_client.get_open_orders.return_value = []
+        self.mock_client.get_order_history.return_value = []
+        self.mock_client.get_order_trades.return_value = []
+        self.mock_client.get_symbols.return_value = [
+            {"symbol": s}
+            for s in (
+                "DOGS_IDR",
+                "POL_IDR",
+                "BTC_IDR",
+                "ETH_IDR",
+                "BNB_IDR",
+                "SOL_IDR",
+                "GRAM_IDR",
+                "SUI_IDR",
+            )
+        ]
         self.executor = TokocryptoOrderExecutor(
             self.mock_client,
             supervised=False,
@@ -165,11 +197,12 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
     # ------------------------------------------------------------------
     # 5. Kegagalan persistensi OCO_SUBMISSION_PENDING mencegah POST
     # ------------------------------------------------------------------
+    @patch("core.executors.tokocrypto_position_monitor.claim_tokocrypto_oco_submission")
     @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
-    def test_5_pending_persistence_failure_aborts_post(self, mock_tg, mock_update):
+    def test_5_pending_persistence_failure_aborts_post(self, mock_tg, mock_update, mock_claim):
         """
-        If persisting OCO_SUBMISSION_PENDING fails:
+        If atomic DB OCO claim fails:
         - place_oco must NOT be called.
         - In-memory claim is released.
         - Fail-closed alert sent.
@@ -182,11 +215,14 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
             "b_order_list_id": "",
             "tp_order_id": "",
             "sl_order_id": "",
+            "verified_net_qty": "49267",
+            "reconciliation_status": "PROVEN_NON_BASE",
+            "entry_fill_time": 1700000000000,
             "oco_state": "OCO_NOT_ATTEMPTED",
             "oco_placement_attempts": 0,
         }
 
-        mock_update.side_effect = RuntimeError("DB write error for OCO_SUBMISSION_PENDING")
+        mock_claim.side_effect = RuntimeError("DB write error for OCO_SUBMISSION_PENDING")
 
         with patch.object(self.executor, "place_oco") as mock_place_oco:
             self.monitor._check_one(trade, verbose=False)
@@ -222,6 +258,9 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
             "b_order_list_id": "",
             "tp_order_id": "",
             "sl_order_id": "",
+            "verified_net_qty": "49267",
+            "reconciliation_status": "PROVEN_NON_BASE",
+            "entry_fill_time": 1700000000000,
             "oco_state": "OCO_NOT_ATTEMPTED",
             "oco_placement_attempts": 0,
         }
@@ -247,10 +286,12 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
     # ------------------------------------------------------------------
     # 7. Siklus berikutnya dapat memeriksa exchange kembali
     # ------------------------------------------------------------------
+    @patch("core.executors.tokocrypto_position_monitor.finalize_tokocrypto_oco_claim", side_effect=_mock_finalize_ok)
+    @patch("core.executors.tokocrypto_position_monitor.claim_tokocrypto_oco_submission", side_effect=_mock_claim_ok)
     @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_7_next_cycle_retries_exchange_inspection_after_transient_failure(
-        self, mock_tg, mock_update
+        self, mock_tg, mock_update, _mock_claim, _mock_finalize
     ):
         """
         Cycle 1: transient exchange error aborts cycle cleanly.
@@ -267,6 +308,9 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
             "entry_price": 0.73,
             "entry_fill_price": 0.73,
             "entry_qty": 49267.0,
+            "verified_net_qty": "49267.0",
+            "reconciliation_status": "PROVEN_NON_BASE",
+            "entry_fill_time": 1700000000000,
             "tp_price": 0.77,
             "sl_price": 0.69,
             "oco_state": "OCO_NOT_ATTEMPTED",
@@ -302,10 +346,12 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
     # ------------------------------------------------------------------
     # 8. Query berhasil dan tidak menemukan OCO mengikuti guard state yang benar
     # ------------------------------------------------------------------
+    @patch("core.executors.tokocrypto_position_monitor.finalize_tokocrypto_oco_claim", side_effect=_mock_finalize_ok)
+    @patch("core.executors.tokocrypto_position_monitor.claim_tokocrypto_oco_submission", side_effect=_mock_claim_ok)
     @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_8_query_success_empty_orders_follows_guard_state(
-        self, mock_tg, mock_update
+        self, mock_tg, mock_update, _mock_claim, _mock_finalize
     ):
         """
         When open orders are confirmed empty:
@@ -320,6 +366,9 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
             "entry_order_id": "1",
             "entry_status": "FILLED",
             "exit_status": "OPEN",
+            "verified_net_qty": "100",
+            "reconciliation_status": "PROVEN_NON_BASE",
+            "entry_fill_time": 1700000000000,
             "oco_state": "OCO_NOT_ATTEMPTED",
             "oco_placement_attempts": 0,
         }
@@ -333,6 +382,9 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
             "entry_order_id": "2",
             "entry_status": "FILLED",
             "exit_status": "OPEN",
+            "verified_net_qty": "100",
+            "reconciliation_status": "PROVEN_NON_BASE",
+            "entry_fill_time": 1700000000000,
             "oco_state": "OCO_PLACEMENT_FAILED",
             "oco_placement_attempts": 1,
         }
@@ -369,13 +421,16 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
     # ------------------------------------------------------------------
     # 9. OCO_SUBMISSION_PENDING tetap fail-closed
     # ------------------------------------------------------------------
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch(
+        "core.executors.tokocrypto_position_monitor.transition_tokocrypto_to_reconciliation_required",
+        return_value={"status": "UPDATED", "oco_state": "RECONCILIATION_REQUIRED"},
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
-    def test_9_submission_pending_remains_fail_closed(self, mock_tg, mock_update):
+    def test_9_submission_pending_remains_fail_closed(self, mock_tg, mock_escalate):
         """
         If trade was in OCO_SUBMISSION_PENDING and open orders are empty:
         - place_oco must NOT be called.
-        - State transitions to RECONCILIATION_REQUIRED.
+        - State transitions to RECONCILIATION_REQUIRED via fenced escalation.
         """
         trade_pending = {
             "symbol": "DOGS_IDR",
@@ -395,18 +450,20 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
             self.monitor._check_one(trade_pending, verbose=False)
             mock_place_oco.assert_not_called()
 
-        # Must have transitioned to RECONCILIATION_REQUIRED
-        self.assertTrue(
-            any(c.args[1].get("oco_state") == "RECONCILIATION_REQUIRED" for c in mock_update.call_args_list)
-        )
+        # Must have transitioned to RECONCILIATION_REQUIRED via fenced conditional transition
+        mock_escalate.assert_called_once()
+        self.assertEqual(mock_escalate.call_args.args[0], "918969910")
+        self.assertEqual(mock_escalate.call_args.kwargs.get("expected_oco_state"), "OCO_SUBMISSION_PENDING")
 
     # ------------------------------------------------------------------
     # 10. Timeout POST tetap fail-closed
     # ------------------------------------------------------------------
+    @patch("core.executors.tokocrypto_position_monitor.finalize_tokocrypto_oco_claim", side_effect=_mock_finalize_ok)
+    @patch("core.executors.tokocrypto_position_monitor.claim_tokocrypto_oco_submission", side_effect=_mock_claim_ok)
     @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_10_post_timeout_fails_closed_no_blind_retry(
-        self, mock_tg, mock_update
+        self, mock_tg, mock_update, _mock_claim, mock_finalize
     ):
         """
         When place_oco encounters a network exception during POST:
@@ -418,6 +475,9 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
             "entry_order_id": "918969910",
             "entry_status": "FILLED",
             "exit_status": "OPEN",
+            "verified_net_qty": "100",
+            "reconciliation_status": "PROVEN_NON_BASE",
+            "entry_fill_time": 1700000000000,
             "oco_state": "OCO_NOT_ATTEMPTED",
             "oco_placement_attempts": 0,
         }
@@ -428,9 +488,9 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
         with patch.object(self.executor, "place_oco", side_effect=TimeoutError("POST connection drop")):
             self.monitor._check_one(trade, verbose=False)
 
-        # Verified RECONCILIATION_REQUIRED
+        # Verified RECONCILIATION_REQUIRED via fenced claim finalization
         self.assertTrue(
-            any(c.args[1].get("oco_state") == "RECONCILIATION_REQUIRED" for c in mock_update.call_args_list)
+            any(c.args[2] == "RECONCILIATION_REQUIRED" for c in mock_finalize.call_args_list)
         )
 
         # Cycle 2: Already in RECONCILIATION_REQUIRED
@@ -442,10 +502,16 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
     # ------------------------------------------------------------------
     # 11. OCO_PLACEMENT_FAILED hanya retry jika aman dan attempts < 3
     # ------------------------------------------------------------------
+    @patch("core.executors.tokocrypto_position_monitor.finalize_tokocrypto_oco_claim", side_effect=_mock_finalize_ok)
+    @patch("core.executors.tokocrypto_position_monitor.claim_tokocrypto_oco_submission", side_effect=_mock_claim_ok)
+    @patch(
+        "core.executors.tokocrypto_position_monitor.transition_tokocrypto_to_reconciliation_required",
+        return_value={"status": "UPDATED", "oco_state": "RECONCILIATION_REQUIRED"},
+    )
     @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_11_max_oco_retries_strictly_enforced_at_3(
-        self, mock_tg, mock_update
+        self, mock_tg, mock_update, mock_escalate, _mock_claim, _mock_finalize
     ):
         """
         - attempts=0: allowed (cycle 0)
@@ -461,6 +527,9 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
             "entry_order_id": "918969911",
             "entry_status": "FILLED",
             "exit_status": "OPEN",
+            "verified_net_qty": "100",
+            "reconciliation_status": "PROVEN_NON_BASE",
+            "entry_fill_time": 1700000000000,
             "oco_state": "OCO_PLACEMENT_FAILED",
             "oco_placement_attempts": 1,
         }
@@ -474,6 +543,9 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
             "entry_order_id": "918969912",
             "entry_status": "FILLED",
             "exit_status": "OPEN",
+            "verified_net_qty": "100",
+            "reconciliation_status": "PROVEN_NON_BASE",
+            "entry_fill_time": 1700000000000,
             "oco_state": "OCO_PLACEMENT_FAILED",
             "oco_placement_attempts": 2,
         }
@@ -494,17 +566,27 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
             self.monitor._check_one(trade_3, verbose=False)
             m3.assert_not_called()
 
-        self.assertTrue(
-            any(c.args[1].get("oco_state") == "RECONCILIATION_REQUIRED" for c in mock_update.call_args_list)
-        )
+        mock_escalate.assert_called_once()
+        self.assertEqual(mock_escalate.call_args.args[0], "918969913")
+        self.assertEqual(mock_escalate.call_args.kwargs.get("expected_oco_state"), "OCO_PLACEMENT_FAILED")
 
     # ------------------------------------------------------------------
     # 12. OCO aktif yang ditemukan tidak memicu OCO kedua
     # ------------------------------------------------------------------
+    @patch(
+        "core.executors.tokocrypto_position_monitor.backfill_tokocrypto_discovered_oco",
+        side_effect=lambda oid, tp, sl, **_kw: {
+            "status": "BACKFILLED",
+            "entry_order_id": oid,
+            "tp_order_id": tp,
+            "sl_order_id": sl,
+            "oco_state": "EXECUTING",
+        },
+    )
     @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_12_active_oco_found_prevents_duplicate_oco(
-        self, mock_tg, mock_update
+        self, mock_tg, mock_update, _mock_backfill
     ):
         """
         - If exchange has active OCO legs discovered, they are backfilled and place_oco is NOT called.
@@ -574,10 +656,12 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
                 self.monitor._check_one(trade, verbose=False)
                 mock_place_oco.assert_not_called()
 
+    @patch("core.executors.tokocrypto_position_monitor.finalize_tokocrypto_oco_claim", side_effect=_mock_finalize_ok)
+    @patch("core.executors.tokocrypto_position_monitor.claim_tokocrypto_oco_submission", side_effect=_mock_claim_ok)
     @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_legacy_position_with_null_or_empty_exit_status_not_skipped(
-        self, mock_tg, mock_update
+        self, mock_tg, mock_update, _mock_claim, _mock_finalize
     ):
         """
         If a trade dictionary has exit_status=None, '', or missing:
@@ -595,6 +679,9 @@ class TestTokocryptoOcoRetry(unittest.TestCase):
                 "entry_price": 0.73,
                 "entry_fill_price": 0.73,
                 "entry_qty": 49267.0,
+                "verified_net_qty": "49267.0",
+                "reconciliation_status": "PROVEN_NON_BASE",
+                "entry_fill_time": 1700000000000,
                 "tp_price": 0.77,
                 "sl_price": 0.69,
                 "oco_state": "OCO_NOT_ATTEMPTED",

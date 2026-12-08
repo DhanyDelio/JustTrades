@@ -39,10 +39,17 @@ DISCLAIMER_TEXT = (
 
 # Classification categories
 DUST_CANDIDATE = "DUST_CANDIDATE"
+ELIGIBLE_DUST = "DUST_CANDIDATE"  # Alias
 ACTIVE_POSITION_RESIDUAL = "ACTIVE_POSITION_RESIDUAL"
+PENDING_ENTRY = "PENDING_ENTRY"
+LOCKED_BALANCE = "LOCKED_BALANCE"
+RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
 UNVERIFIED = "UNVERIFIED"
 
 ACTIVE_POSITION_WARNING = "JANGAN DIKONVERSI — POSISI/ORDER MASIH AKTIF"
+LOCKED_BALANCE_WARNING = "JANGAN DIKONVERSI — SALDO ASET TERKUNCI DI BURSA"
+PENDING_ENTRY_WARNING = "TUNDA KONVERSI — ADA ORDER BUY AKTIF PADA SIMBOL INI"
+RECONCILIATION_WARNING = "PERLU REKONSILIASI — STATUS ORDER MERAGUKAN"
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +83,9 @@ class DustSummary:
     total_eligible_dust_idr: float = 0.0
     eligible_count: int = 0
     active_residual_count: int = 0
+    pending_entry_count: int = 0
+    locked_balance_count: int = 0
+    reconciliation_count: int = 0
     unverified_count: int = 0
     threshold_idr: float = DEFAULT_DUST_THRESHOLD_IDR
     has_unverified: bool = False
@@ -90,6 +100,18 @@ class DustSummary:
     @property
     def active_residual_items(self) -> list[DustItem]:
         return [i for i in self.items if i.classification == ACTIVE_POSITION_RESIDUAL]
+
+    @property
+    def pending_entry_items(self) -> list[DustItem]:
+        return [i for i in self.items if i.classification == PENDING_ENTRY]
+
+    @property
+    def locked_balance_items(self) -> list[DustItem]:
+        return [i for i in self.items if i.classification == LOCKED_BALANCE]
+
+    @property
+    def reconciliation_items(self) -> list[DustItem]:
+        return [i for i in self.items if i.classification == RECONCILIATION_REQUIRED]
 
     @property
     def unverified_items(self) -> list[DustItem]:
@@ -150,13 +172,16 @@ def classify_and_aggregate_dust(
     price_lookup: dict[str, float] | None = None,
 ) -> DustSummary:
     """
-    Classify wallet balances into DUST_CANDIDATE, ACTIVE_POSITION_RESIDUAL, or UNVERIFIED.
+    Classify wallet balances into DUST_CANDIDATE, PENDING_ENTRY, ACTIVE_POSITION_RESIDUAL,
+    LOCKED_BALANCE, RECONCILIATION_REQUIRED, or UNVERIFIED.
 
     Invariants:
       - If open_trades is None (DB failure) or exchange_open_orders is None (API failure),
         assets with balance are classified as UNVERIFIED (fail closed).
-      - Assets with locked balance > 0, or matching open orders/trades, are classified as
-        ACTIVE_POSITION_RESIDUAL.
+      - Historical trades (TP_HIT, SL_HIT, CLOSED_MANUAL, CANCELED) NEVER block dust.
+      - Pending BUY orders (NEW) lock IDR (quote) and are marked PENDING_ENTRY without
+        falsely claiming the asset is an active position.
+      - Assets with locked balance > 0 are classified as LOCKED_BALANCE or ACTIVE_POSITION_RESIDUAL.
       - Total eligible dust ONLY sums DUST_CANDIDATE items.
     """
     threshold = (
@@ -169,33 +194,101 @@ def classify_and_aggregate_dust(
     db_verified = open_trades is not None
     exchange_verified = exchange_open_orders is not None
 
-    # Collect symbols with active exposure in database
-    active_db_symbols: set[str] = set()
+    # Collect symbols with active exposure or pending states in database
+    db_symbol_state: dict[str, dict[str, Any]] = {}
     if db_verified:
         for t in open_trades:
             sym = str(t.get("symbol") or "").upper()
+            if not sym:
+                continue
+
             exit_st = str(t.get("exit_status") or "").upper()
             entry_st = str(t.get("entry_status") or "").upper()
             oco_st = str(t.get("oco_state") or "").upper()
-            # If trade is not definitely closed and settled, consider it active
-            if exit_st == "OPEN" or entry_st in ("NEW", "PARTIALLY_FILLED", "FILLED", "ENTRY_SUBMISSION_PENDING") or oco_st in ("EXECUTING", "RECONCILIATION_REQUIRED", "STUCK_OCO", "CRITICAL_ANOMALY"):
-                if sym:
-                    active_db_symbols.add(sym)
+            has_anomaly = bool(t.get("has_anomaly", False))
 
-    # Collect symbols with active working orders on exchange
-    active_exchange_symbols: set[str] = set()
+            st = db_symbol_state.setdefault(
+                sym,
+                {
+                    "has_reconciliation": False,
+                    "has_active_position": False,
+                    "has_pending_entry": False,
+                    "active_trade_ids": [],
+                },
+            )
+
+            # 1. Reconciliation or Anomaly in DB
+            if (
+                oco_st in ("RECONCILIATION_REQUIRED", "CRITICAL_ANOMALY", "STUCK_OCO")
+                or entry_st == "RECONCILIATION_REQUIRED"
+                or has_anomaly
+            ):
+                st["has_reconciliation"] = True
+                st["active_trade_ids"].append(t.get("id"))
+                continue
+
+            # 2. Terminal trades: settled and closed — NEVER block dust
+            if exit_st in ("TP_HIT", "SL_HIT", "CLOSED_MANUAL", "CANCELED", "CLOSED"):
+                continue
+
+            # 3. Active position holding coin (FILLED entry with OPEN exit)
+            if exit_st == "OPEN" and entry_st == "FILLED":
+                st["has_active_position"] = True
+                st["active_trade_ids"].append(t.get("id"))
+                continue
+
+            # 4. Pending entry (BUY limit order waiting to fill)
+            if exit_st == "OPEN" and entry_st in ("NEW", "PARTIALLY_FILLED", "ENTRY_SUBMISSION_PENDING"):
+                st["has_pending_entry"] = True
+                st["active_trade_ids"].append(t.get("id"))
+                continue
+
+            # Fallback for unexpected OPEN state
+            if exit_st == "OPEN":
+                st["has_active_position"] = True
+                st["active_trade_ids"].append(t.get("id"))
+
+    # Collect active working orders on exchange
+    exchange_symbol_state: dict[str, dict[str, Any]] = {}
     if exchange_verified:
         for o in exchange_open_orders:
             sym = str(o.get("symbol") or "").upper()
-            st = str(o.get("status") or "").upper()
-            if st in ("0", "1", "NEW", "PARTIALLY_FILLED") or o.get("orderId"):
-                if sym:
-                    active_exchange_symbols.add(sym)
+            if not sym:
+                continue
+
+            st_raw = str(o.get("status") or "").upper()
+            if st_raw in ("FILLED", "CANCELED", "REJECTED", "EXPIRED", "2", "3", "4", "5"):
+                continue
+
+            ex_st = exchange_symbol_state.setdefault(
+                sym,
+                {
+                    "has_sell_order": False,
+                    "has_buy_order": False,
+                    "order_ids": [],
+                },
+            )
+
+            side_raw = str(o.get("side", "")).upper()
+            oid = o.get("orderId")
+            if oid:
+                ex_st["order_ids"].append(oid)
+
+            if side_raw in ("1", "SELL"):
+                ex_st["has_sell_order"] = True
+            elif side_raw in ("0", "BUY"):
+                ex_st["has_buy_order"] = True
+            else:
+                # Ambiguous or omitted side -> fail closed: treat as potential sell order
+                ex_st["has_sell_order"] = True
 
     items: list[DustItem] = []
     total_eligible = 0.0
     n_eligible = 0
     n_active = 0
+    n_pending = 0
+    n_locked = 0
+    n_reconciliation = 0
     n_unverified = 0
 
     for bal in balances or []:
@@ -230,8 +323,15 @@ def classify_and_aggregate_dust(
 
         # Check association with active positions/orders
         associated_symbol = f"{asset}_IDR"
-        is_in_active_db = associated_symbol in active_db_symbols
-        is_in_active_exchange = associated_symbol in active_exchange_symbols
+        db_st = db_symbol_state.get(associated_symbol, {})
+        ex_st = exchange_symbol_state.get(associated_symbol, {})
+
+        is_db_reconciliation = db_st.get("has_reconciliation", False)
+        is_db_active_position = db_st.get("has_active_position", False)
+        is_db_pending_entry = db_st.get("has_pending_entry", False)
+
+        is_ex_sell = ex_st.get("has_sell_order", False)
+        is_ex_buy = ex_st.get("has_buy_order", False)
         has_locked = locked > 0.0
 
         # Classification decision tree
@@ -245,21 +345,47 @@ def classify_and_aggregate_dust(
             )
             warning = None
             n_unverified += 1
-        elif has_locked or is_in_active_db or is_in_active_exchange:
-            # Associated with active position / pending order / OCO
+        elif is_db_reconciliation:
+            # DB anomaly or OCO reconciliation required
+            classification = RECONCILIATION_REQUIRED
+            warning = RECONCILIATION_WARNING
+            reason = "Posisi/OCO di database memerlukan rekonsiliasi atau terdeteksi anomali"
+            n_reconciliation += 1
+        elif is_db_active_position or is_ex_sell:
+            # Holding active position or open sell order
             classification = ACTIVE_POSITION_RESIDUAL
             warning = ACTIVE_POSITION_WARNING
-            reason = (
-                f"Terkait order aktif ({'locked balance' if has_locked else ''}"
-                f"{', open order exchange' if is_in_active_exchange else ''}"
-                f"{', posisi DB aktif' if is_in_active_db else ''})".strip()
-            )
+            details = []
+            if is_db_active_position:
+                details.append("posisi aktif (FILLED) di DB")
+            if is_ex_sell:
+                details.append("open order jual di exchange")
+            if has_locked:
+                details.append(f"locked: {locked:,.8f} {asset}")
+            reason = f"Terkait posisi aktif ({', '.join(details)})"
             n_active += 1
+        elif has_locked:
+            # Asset itself is locked without active DB trade
+            classification = LOCKED_BALANCE
+            warning = LOCKED_BALANCE_WARNING
+            reason = f"Saldo koin terkunci di bursa ({locked:,.8f} {asset})"
+            n_locked += 1
+        elif is_db_pending_entry or is_ex_buy:
+            # BUY order is pending fill (locks IDR, coin in wallet is prior residual)
+            classification = PENDING_ENTRY
+            warning = PENDING_ENTRY_WARNING
+            details = []
+            if is_db_pending_entry:
+                details.append("order BUY di DB")
+            if is_ex_buy:
+                details.append("open order beli di exchange")
+            reason = f"Order BUY limit pending fill (mengunci IDR) — saldo dompet adalah residu trade lalu ({', '.join(details)})"
+            n_pending += 1
         elif price is None or est_value is None:
             # Missing or unqueryable price -> cannot determine notional
             classification = UNVERIFIED
             warning = None
-            reason = "Harga ticker tidak tersedia"
+            reason = "Harga ticker tidak tersedia atau tidak valid"
             n_unverified += 1
         elif free > 0.0 and est_value < threshold:
             # Free balance under threshold with zero locked and clean verification
@@ -288,11 +414,18 @@ def classify_and_aggregate_dust(
             )
         )
 
-    # Sort items: DUST_CANDIDATE first (highest value desc), then ACTIVE, then UNVERIFIED
+    # Sort items: DUST_CANDIDATE first (highest value desc), then PENDING, ACTIVE, LOCKED, RECONCILIATION, UNVERIFIED
     def _sort_key(item: DustItem):
-        order = {DUST_CANDIDATE: 0, ACTIVE_POSITION_RESIDUAL: 1, UNVERIFIED: 2}
+        order = {
+            DUST_CANDIDATE: 0,
+            PENDING_ENTRY: 1,
+            ACTIVE_POSITION_RESIDUAL: 2,
+            LOCKED_BALANCE: 3,
+            RECONCILIATION_REQUIRED: 4,
+            UNVERIFIED: 5,
+        }
         val = item.estimated_value_idr or 0.0
-        return (order.get(item.classification, 3), -val)
+        return (order.get(item.classification, 6), -val)
 
     items.sort(key=_sort_key)
 
@@ -301,9 +434,12 @@ def classify_and_aggregate_dust(
         total_eligible_dust_idr=round(total_eligible, 2),
         eligible_count=n_eligible,
         active_residual_count=n_active,
+        pending_entry_count=n_pending,
+        locked_balance_count=n_locked,
+        reconciliation_count=n_reconciliation,
         unverified_count=n_unverified,
         threshold_idr=threshold,
-        has_unverified=n_unverified > 0,
+        has_unverified=n_unverified > 0 or not db_verified or not exchange_verified,
     )
 
 
@@ -328,6 +464,14 @@ def format_dust_telegram_message(summary: DustSummary) -> str:
             lines.append(f"  • {item.asset}: {item.free:,.8f}".rstrip("0").rstrip(".") + f" ({val_s})")
         lines.append("")
 
+    pending = summary.pending_entry_items
+    if pending:
+        lines.append("🔵 Order Beli Pending (Tunda Konversi):")
+        for item in pending:
+            val_s = f"~Rp {item.estimated_value_idr:,.0f}" if item.estimated_value_idr else "?"
+            lines.append(f"  • {item.asset}: {item.free:,.8f}".rstrip("0").rstrip(".") + f" ({val_s})")
+        lines.append("")
+
     active = summary.active_residual_items
     if active:
         lines.append("🟡 Terkait Posisi/Order Aktif (JANGAN DIKONVERSI):")
@@ -338,6 +482,26 @@ def format_dust_telegram_message(summary: DustSummary) -> str:
                 + f", locked={item.locked:,.8f}".rstrip("0").rstrip(".")
                 + f" ({val_s})"
             )
+        lines.append("")
+
+    locked = summary.locked_balance_items
+    if locked:
+        lines.append("🟠 Saldo Koin Terkunci di Bursa (JANGAN DIKONVERSI):")
+        for item in locked:
+            val_s = f"~Rp {item.estimated_value_idr:,.0f}" if item.estimated_value_idr else "?"
+            lines.append(
+                f"  • {item.asset}: free={item.free:,.8f}".rstrip("0").rstrip(".")
+                + f", locked={item.locked:,.8f}".rstrip("0").rstrip(".")
+                + f" ({val_s})"
+            )
+        lines.append("")
+
+    reconcil = summary.reconciliation_items
+    if reconcil:
+        lines.append("🔴 Perlu Rekonsiliasi (PERIKSA BURSA):")
+        for item in reconcil:
+            val_s = f"~Rp {item.estimated_value_idr:,.0f}" if item.estimated_value_idr else "?"
+            lines.append(f"  • {item.asset}: {item.free:,.8f}".rstrip("0").rstrip(".") + f" ({val_s})")
         lines.append("")
 
     unverified = summary.unverified_items

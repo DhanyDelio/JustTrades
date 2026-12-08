@@ -36,6 +36,20 @@ def _build_test_setup():
     mock_client.round_step = TokocryptoClient.round_step
     mock_client.get_open_orders.return_value = []
     mock_client.get_order_history.return_value = []
+    mock_client.get_order_trades.return_value = []
+    mock_client.get_symbols.return_value = [
+        {"symbol": s}
+        for s in (
+            "POL_IDR",
+            "GRAM_IDR",
+            "BTC_IDR",
+            "ETH_IDR",
+            "SUI_IDR",
+            "SOL_IDR",
+            "RENDER_IDR",
+            "VIRTUAL_IDR",
+        )
+    ]
 
     sym = MagicMock(spec=ExchangeSymbol)
     sym.tick_size = 1.0
@@ -77,6 +91,8 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
             "entry_fill_price": 1797.0,
             "entry_fill_time": 1791447974407,
             "entry_qty": 20.2,
+            "verified_net_qty": "20.2",
+            "reconciliation_status": "PROVEN_NON_BASE",
             "entry_notional_idr": 36299.4,
             "tp_price": 1895.0,
             "sl_price": 1758.0,
@@ -208,6 +224,28 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
         }
 
         self.client.get_order_detail.side_effect = [raw_sl_active, raw_sl_canceled]
+        self.client.get_order_history.return_value = [
+            {
+                "orderId": "917549757",
+                "symbol": "POL_IDR",
+                "side": 1,
+                "status": 3,
+                "executedQty": "5.0",
+                "executedPrice": "1755.0",
+                "createTime": 1791448000000,
+            }
+        ]
+        self.client.get_order_trades.return_value = [
+            {
+                "tradeId": "9175497571",
+                "orderId": "917549757",
+                "symbol": "POL_IDR",
+                "qty": "5.0",
+                "price": "1755.0",
+                "isBuyer": False,
+                "time": 1791448000000,
+            }
+        ]
         self.client.get_balance.return_value = ExchangeBalance("POL", free=15.2, locked=0.0)
 
         with patch.object(self.executor, "cancel_order", return_value=True):
@@ -433,7 +471,10 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
             "tp_order_id": "888111223",
             "sl_order_id": "888111224",
             "entry_price": 1_000_000_000.0,
+            "entry_fill_time": 1700000000000,
             "entry_qty": 0.05,
+            "verified_net_qty": "0.05",
+            "reconciliation_status": "PROVEN_NON_BASE",
             "sl_price": 950_000_000.0,
             "exit_status": "OPEN",
         }
@@ -445,6 +486,18 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
             "origQty": "0.05",
         }
         raw_sl_canceled = dict(raw_sl_active, status=4)  # CANCELED
+        btc_sym = MagicMock(spec=ExchangeSymbol)
+        btc_sym.tick_size = 1.0
+        btc_sym.step_size = 0.00001
+        btc_sym.min_qty = 0.00001
+        btc_sym.min_notional = 10_000.0
+        btc_sym.constraints = {
+            "tick_size": 1.0,
+            "step_size": 0.00001,
+            "min_qty": 0.00001,
+            "min_notional": 10_000.0,
+        }
+        self.client.get_symbol.return_value = btc_sym
         self.client.get_order_detail.side_effect = [raw_sl_active, raw_sl_canceled]
         self.client.get_balance.return_value = ExchangeBalance(asset="BTC", free=0.05, locked=0.0)
 
@@ -529,8 +582,12 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
         ]
         gram_trade = {
             "symbol": "GRAM_IDR",
+            "entry_order_id": "917924001",
+            "entry_fill_time": 1700000000000,
             "sl_order_id": "917924367",
             "entry_qty": 1.28,
+            "verified_net_qty": "1.28",
+            "reconciliation_status": "PROVEN_NON_BASE",
             "sl_price": 25478.0,
         }
         with patch.object(self.executor, "cancel_order", return_value=True):
@@ -563,12 +620,38 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
         }
         raw_sl_canceled = dict(raw_sl_active, status=3)
         self.client.get_order_detail.side_effect = [raw_sl_active, raw_sl_canceled]
+        self.client.get_order_history.return_value = [
+            {
+                "orderId": "917924367",
+                "symbol": "GRAM_IDR",
+                "side": 1,
+                "status": 3,
+                "executedQty": "0.5",
+                "executedPrice": "25400.0",
+                "createTime": 1700000100000,
+            }
+        ]
+        self.client.get_order_trades.return_value = [
+            {
+                "tradeId": "9179243671",
+                "orderId": "917924367",
+                "symbol": "GRAM_IDR",
+                "qty": "0.5",
+                "price": "25400.0",
+                "isBuyer": False,
+                "time": 1700000100000,
+            }
+        ]
         self.client.get_balance.return_value = ExchangeBalance(asset="GRAM", free=0.78, locked=0.0)
 
         gram_trade = {
             "symbol": "GRAM_IDR",
+            "entry_order_id": "917924002",
+            "entry_fill_time": 1700000000000,
             "sl_order_id": "917924367",
             "entry_qty": 1.28,
+            "verified_net_qty": "1.28",
+            "reconciliation_status": "PROVEN_NON_BASE",
             "sl_price": 25478.0,
         }
         with patch.object(self.executor, "cancel_order", return_value=True):
@@ -606,8 +689,12 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
 
         gram_trade = {
             "symbol": "GRAM_IDR",
+            "entry_order_id": "917924003",
+            "entry_fill_time": 1700000000000,
             "sl_order_id": "917924367",
             "entry_qty": 1.28,
+            "verified_net_qty": "1.28",
+            "reconciliation_status": "PROVEN_NON_BASE",
             "sl_price": 25478.0,
         }
         with patch.object(self.executor, "cancel_order", return_value=True):
@@ -641,8 +728,12 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
 
         gram_trade = {
             "symbol": "GRAM_IDR",
+            "entry_order_id": "917924004",
+            "entry_fill_time": 1700000000000,
             "sl_order_id": "917924367",
             "entry_qty": 1.28,
+            "verified_net_qty": "1.28",
+            "reconciliation_status": "PROVEN_NON_BASE",
             "sl_price": 25478.0,
         }
         # cancel_order returned False because bursa rejected cancel (order was already filling)
@@ -718,12 +809,38 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
             "origQty": "1.28",
         }
         self.client.get_order_detail.return_value = raw_sl_expired
+        self.client.get_order_history.return_value = [
+            {
+                "orderId": "917924367",
+                "symbol": "GRAM_IDR",
+                "side": 1,
+                "status": 6,
+                "executedQty": "0.5",
+                "executedPrice": "25400.0",
+                "createTime": 1700000100000,
+            }
+        ]
+        self.client.get_order_trades.return_value = [
+            {
+                "tradeId": "9179243672",
+                "orderId": "917924367",
+                "symbol": "GRAM_IDR",
+                "qty": "0.5",
+                "price": "25400.0",
+                "isBuyer": False,
+                "time": 1700000100000,
+            }
+        ]
         self.client.get_balance.return_value = ExchangeBalance(asset="GRAM", free=0.78, locked=0.0)
 
         gram_trade = {
             "symbol": "GRAM_IDR",
+            "entry_order_id": "917924005",
+            "entry_fill_time": 1700000000000,
             "sl_order_id": "917924367",
             "entry_qty": 1.28,
+            "verified_net_qty": "1.28",
+            "reconciliation_status": "PROVEN_NON_BASE",
             "sl_price": 25478.0,
         }
         with patch.object(self.executor, "cancel_order", return_value=True):
@@ -760,8 +877,12 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
 
         gram_trade = {
             "symbol": "GRAM_IDR",
+            "entry_order_id": "917924003",
+            "entry_fill_time": 1700000000000,
             "sl_order_id": "917924367",
             "entry_qty": 1.28,
+            "verified_net_qty": "1.28",
+            "reconciliation_status": "PROVEN_NON_BASE",
             "sl_price": 25478.0,
         }
         with patch.object(self.executor, "cancel_order", return_value=True):
@@ -781,19 +902,30 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
         self.client.get_balance.return_value = ExchangeBalance(asset="GRAM", free=1.28, locked=0.0)
         self.client._signed_post.side_effect = TokocryptoNetworkError("Read timed out")
         # History contains the filled market sell order that was accepted despite timeout!
-        self.client.get_order_history.return_value = [
-            {
-                "orderId": "MKT_TIMEOUT_RECOVERED",
-                "symbol": "GRAM_IDR",
-                "side": 1,
-                "type": 2,
-                "status": 2,
-                "executedPrice": "25100.0",
-                "executedQty": "1.28",
-                "createTime": now_ms,
-            }
+        self.client.get_order_history.side_effect = [
+            [],
+            [
+                {
+                    "orderId": "MKT_TIMEOUT_RECOVERED",
+                    "symbol": "GRAM_IDR",
+                    "side": 1,
+                    "type": 2,
+                    "status": 2,
+                    "executedPrice": "25100.0",
+                    "executedQty": "1.28",
+                    "createTime": now_ms,
+                }
+            ],
         ]
-        res = self.executor.execute_market_sell("GRAM_IDR", 1.28)
+        gram_trade = {
+            "symbol": "GRAM_IDR",
+            "entry_order_id": "917924007",
+            "entry_fill_time": now_ms - 60_000,
+            "entry_qty": 1.28,
+            "verified_net_qty": "1.28",
+            "reconciliation_status": "PROVEN_NON_BASE",
+        }
+        res = self.executor.execute_market_sell("GRAM_IDR", 1.28, trade=gram_trade)
         self.assertIsNotNone(res)
         self.assertEqual(res["orderId"], "MKT_TIMEOUT_RECOVERED")
         self.assertEqual(res["executedPrice"], "25100.0")
@@ -812,7 +944,15 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
         self.client._signed_post.side_effect = TokocryptoNetworkError("POST dropped connection")
         self.client.get_order_history.return_value = []
 
-        res = self.executor.execute_market_sell("GRAM_IDR", 1.28)
+        gram_trade = {
+            "symbol": "GRAM_IDR",
+            "entry_order_id": "917924008",
+            "entry_fill_time": 1700000000000,
+            "entry_qty": 1.28,
+            "verified_net_qty": "1.28",
+            "reconciliation_status": "PROVEN_NON_BASE",
+        }
+        res = self.executor.execute_market_sell("GRAM_IDR", 1.28, trade=gram_trade)
         self.assertIsNone(res)
 
     # ----------------------------------------------------------------------
@@ -851,6 +991,7 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
         self.client.get_order_history.return_value = [
             {
                 "orderId": "MKT_PREV_ATTEMPT",
+                "symbol": "GRAM_IDR",
                 "side": 1,
                 "status": 2,
                 "executedPrice": "25200.0",
@@ -858,10 +999,25 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
                 "createTime": now_ms,
             }
         ]
+        self.client.get_order_trades.return_value = [
+            {
+                "tradeId": "MKT_PREV_FILL_1",
+                "orderId": "MKT_PREV_ATTEMPT",
+                "symbol": "GRAM_IDR",
+                "qty": "1.28",
+                "price": "25200.0",
+                "isBuyer": False,
+                "time": now_ms,
+            }
+        ]
         gram_trade = {
             "symbol": "GRAM_IDR",
+            "entry_order_id": "917924009",
+            "entry_fill_time": now_ms - 60_000,
             "sl_order_id": "917924367",
             "entry_qty": 1.28,
+            "verified_net_qty": "1.28",
+            "reconciliation_status": "PROVEN_NON_BASE",
             "sl_price": 25478.0,
         }
         with patch.object(self.executor, "cancel_order", return_value=True):
@@ -937,13 +1093,39 @@ class TestTokocryptoStopLimitRecovery(unittest.TestCase):
         }
         raw_sl_canceled = dict(raw_sl_active, status=3)
         self.client.get_order_detail.side_effect = [raw_sl_active, raw_sl_canceled]
+        self.client.get_order_history.return_value = [
+            {
+                "orderId": "917549757",
+                "symbol": "POL_IDR",
+                "side": 1,
+                "status": 3,
+                "executedQty": "20.15",
+                "executedPrice": "1750.0",
+                "createTime": 1700000100000,
+            }
+        ]
+        self.client.get_order_trades.return_value = [
+            {
+                "tradeId": "9175497579",
+                "orderId": "917549757",
+                "symbol": "POL_IDR",
+                "qty": "20.15",
+                "price": "1750.0",
+                "isBuyer": False,
+                "time": 1700000100000,
+            }
+        ]
         # Free balance is only 0.05 (dust)
         self.client.get_balance.return_value = ExchangeBalance(asset="POL", free=0.05, locked=0.0)
 
         pol_trade = {
             "symbol": "POL_IDR",
+            "entry_order_id": "917510991",
+            "entry_fill_time": 1700000000000,
             "sl_order_id": "917549757",
             "entry_qty": 20.2,
+            "verified_net_qty": "20.2",
+            "reconciliation_status": "PROVEN_NON_BASE",
             "sl_price": 1758.0,
         }
         with patch.object(self.executor, "cancel_order", return_value=True):

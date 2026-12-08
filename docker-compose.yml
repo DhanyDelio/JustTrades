@@ -1,8 +1,7 @@
 services:
   # ── Production Bot (24/7 polling loop) ──────────────────────
-  # Runs both Spot (with ML v2 Shadow Scoring) and Futures
-  # (rule-based, no ML) pipelines every hour.
-  # Use ENABLE_SPOT=0 or ENABLE_FUTURES=0 to disable a pipeline.
+  # Initial deployment is strictly locked to TRADING-DISABLED mode:
+  # ENABLE_SPOT=0, ENABLE_FUTURES=0, ENABLE_TOKO=0 (overrides .env).
   swing_trade:
     build: .
     container_name: swing_trade_bot
@@ -10,8 +9,24 @@ services:
     env_file:
       - .env
     volumes:
-      - ./.env:/app/.env
-    # Ensure Python output is not buffered (visible in docker logs)
+      - ./.env:/app/.env:ro
+      # Persistent host bind mounts keep runtime state, fallback logs, timing telemetry,
+      # and generated charts outside the ephemeral container writable layer across
+      # `docker compose down && docker compose up -d --build` deploys and rollbacks.
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./charts:/app/charts
+    # Explicit environment overrides env_file so missing/stale .env keys
+    # can NEVER activate any trading executor on startup or restart.
     environment:
       - PYTHONUNBUFFERED=1
       - APP_ENV=production
+      - ENABLE_SPOT=0
+      - ENABLE_FUTURES=0
+      - ENABLE_TOKO=0
+      - TOKO_PRODUCTION_ACTIVATION_UNLOCKED=0
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"

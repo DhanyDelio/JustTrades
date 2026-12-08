@@ -3,32 +3,43 @@
 .gitignore
 .github
 
-# Python cache
+# Python virtual environments & caches
+venv
+.venv
+venv*
 __pycache__
 *.pyc
 *.pyo
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
 
-# Environment (injected via docker-compose env_file)
+# Environment & secrets (injected via docker-compose)
 .env
+.env.*
+!.env.example
 .env.example
 
-# OS files
+# OS & Editor files
 .DS_Store
-
-# Data cache (downloaded at runtime if needed)
-data_cache
-
-# IDE / Editor
 .vscode
 .idea
 .agents
 
-# Tests (not needed in production image)
+# Local logs, caches, documentation & non-runtime artifacts
+logs
+*.log
+data_cache
+data
 tests
-
-# Analysis & charts (not needed in production)
 analysis
 charts
+reports
+docs
 
-# ML models are copied in at build time, but training output
-# should be mounted as a volume so it persists
+# ML training caches & research snapshots (keep ml/models/ & ml/ml_scorer.py for runtime)
+ml/cache
+ml/snapshots
+ml/reports

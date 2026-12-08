@@ -5,8 +5,10 @@ from datetime import datetime, timedelta
 import streamlit.components.v1 as components
 
 from dotenv import load_dotenv
+from services.supabase_client import is_test_environment
 
-load_dotenv()
+if not is_test_environment():
+    load_dotenv()
 
 import pandas as pd
 import numpy as np
@@ -407,21 +409,49 @@ def _sync_session_state():
 _sync_session_state()
 
 
-def load_trade_data() -> pd.DataFrame:
+def _fetch_snapshot_rows(
+    key: str,
+    state_attr: str,
+    timing_label: str,
+    error_title: str,
+) -> list[dict] | None:
+    """Fetch rows from snapshot cache, falling back to last known global_state on transient failure."""
     try:
         _t0 = time.perf_counter()
         snapshot = get_fresh_snapshot()
         log_timing(
-            f"[TIMING] dashboard.load_trade_data.get_fresh_snapshot: {(time.perf_counter() - _t0) * 1000:.0f}ms"
+            f"[TIMING] {timing_label}: {(time.perf_counter() - _t0) * 1000:.0f}ms"
         )
-        rows = list(snapshot.get("spot_rows") or [])
+        rows = list(snapshot.get(key) or [])
         with global_state.lock:
-            global_state.spot_rows = rows
+            setattr(global_state, state_attr, rows)
+        return rows
     except Exception as exc:
-        st.error("Failed to load spot trades from Supabase.")
+        with global_state.lock:
+            cached = getattr(global_state, state_attr, None)
+            cached_copy = list(cached) if cached is not None else None
+        if cached_copy is not None:
+            st.warning(
+                f"{error_title} Koneksi/DNS sementara terganggu — menampilkan data cache terakhir ({len(cached_copy)} baris)."
+            )
+            return cached_copy
+        st.error(error_title)
+        if "nodename nor servname" in str(exc).lower():
+            st.info(
+                "Tip: Hostname Supabase gagal di-resolve (DNS/internet terputus atau DNS IPv6 ISP lambat). "
+                "Cek Wi-Fi/DNS (`1.1.1.1` / `2606:4700:4700::1111`), lalu klik Rerun."
+            )
         st.exception(exc)
-        return pd.DataFrame()
+        return None
 
+
+def load_trade_data() -> pd.DataFrame:
+    rows = _fetch_snapshot_rows(
+        key="spot_rows",
+        state_attr="spot_rows",
+        timing_label="dashboard.load_trade_data.get_fresh_snapshot",
+        error_title="Failed to load spot trades from Supabase.",
+    )
     if not rows:
         return pd.DataFrame()
 
@@ -487,23 +517,27 @@ def load_trade_data() -> pd.DataFrame:
     return df
 
 
+# Spot-only provenance exclusion — mirrors ml/train_v1.py & train_v2.py.
+# Exclude non-genuine exits (phantom price-guard, emergency closes, manual resolutions)
+# so analytics and Effective N remain clean and consistent.
+# Futures uses a separate function (build_futures_side_stats) with its own
+# exit_reason vocabulary (EXCHANGE_SL/EXCHANGE_TP/EMERGENCY_*), so this
+# list never applies to Futures.
+SPOT_EXCLUDED_EXIT_REASONS = {
+    "PRICE_GUARD_SL",
+    "UNPROTECTED_SL_BREACH",
+    "UNPROTECTED_TP_BREACH",
+    "OCO_STUCK_MANUAL_RESOLUTION",
+    "EMERGENCY_CLOSED",
+    "RECOVERED_SL_HIT",
+    "STALE_SETUP_CANCELLED",
+}
+
+
 def build_metrics(df: pd.DataFrame):
-    # Spot-only provenance exclusion — mirrors ml/train_v1.py & train_v2.py.
-    # Futures uses a separate function (build_futures_side_stats) with its own
-    # exit_reason vocabulary (EXCHANGE_SL/EXCHANGE_TP/EMERGENCY_*), so this
-    # list never applies to Futures.
-    SPOT_EXCLUDED_EXIT_REASONS = {
-        "PRICE_GUARD_SL",
-        "UNPROTECTED_SL_BREACH",
-        "UNPROTECTED_TP_BREACH",
-        "OCO_STUCK_MANUAL_RESOLUTION",
-        "EMERGENCY_CLOSED",
-        "RECOVERED_SL_HIT",
-        "STALE_SETUP_CANCELLED",
-    }
     resolved = df[df["is_outcome"]].copy()
     # Apply provenance filter: exclude non-genuine exits (phantom price-guard,
-    # emergency closes, manual resolutions) from Effective N.
+    # emergency closes, manual resolutions) from Effective N and Realized PnL.
     if "exit_reason" in resolved.columns:
         resolved = resolved[~resolved["exit_reason"].isin(SPOT_EXCLUDED_EXIT_REASONS)]
     total_trades = int(len(df))
@@ -538,34 +572,35 @@ def build_metrics(df: pd.DataFrame):
 
 
 def build_equity_curve(df: pd.DataFrame):
+    """
+    Cumulative equity curve for Spot (genuine exits only).
+    Applies SPOT_EXCLUDED_EXIT_REASONS provenance filter so that the cumulative
+    PnL progression perfectly aligns with the Realized PnL metric card.
+    """
     resolved = df[df["is_outcome"]].copy()
     if resolved.empty:
         return None
-
-    data = []
-    for mode in ["single", "lab"]:
-        subset = resolved[resolved["cluster_mode"] == mode].copy()
-        if subset.empty:
-            continue
-        subset = subset.sort_values("exit_dt")
-        subset["cumulative_pnl"] = subset["realized_pnl_usd"].cumsum()
-        subset["mode"] = mode.title()
-        data.append(subset[["exit_dt", "cumulative_pnl", "mode"]])
-
-    if not data:
+    if "exit_reason" in resolved.columns:
+        resolved = resolved[~resolved["exit_reason"].isin(SPOT_EXCLUDED_EXIT_REASONS)]
+    if resolved.empty:
         return None
 
-    chart_df = pd.concat(data, ignore_index=True)
+    resolved = resolved.sort_values("exit_dt").copy()
+    resolved["cumulative_pnl"] = resolved["realized_pnl_usd"].cumsum()
+
     fig = px.line(
-        chart_df,
+        resolved,
         x="exit_dt",
         y="cumulative_pnl",
-        color="mode",
         markers=True,
         labels={
             "exit_dt": "Exit time",
             "cumulative_pnl": "Cumulative PnL ($)",
-            "mode": "Mode",
+        },
+        hover_data={
+            "symbol": True,
+            "realized_pnl_usd": ":+.2f",
+            "cluster_mode": True,
         },
     )
     fig.update_layout(template="plotly_white", margin=dict(l=20, r=20, t=40, b=20))
@@ -574,6 +609,10 @@ def build_equity_curve(df: pd.DataFrame):
 
 def build_symbol_pnl(df: pd.DataFrame):
     resolved = df[df["is_outcome"]].copy()
+    if resolved.empty:
+        return None
+    if "exit_reason" in resolved.columns:
+        resolved = resolved[~resolved["exit_reason"].isin(SPOT_EXCLUDED_EXIT_REASONS)]
     if resolved.empty:
         return None
 
@@ -603,6 +642,10 @@ def build_symbol_pnl(df: pd.DataFrame):
 
 def build_hourly_charts(df: pd.DataFrame):
     resolved = df[df["is_outcome"]].copy()
+    if resolved.empty:
+        return None, None
+    if "exit_reason" in resolved.columns:
+        resolved = resolved[~resolved["exit_reason"].isin(SPOT_EXCLUDED_EXIT_REASONS)]
     if resolved.empty:
         return None, None
 
@@ -651,6 +694,10 @@ def build_rr_scatter(df: pd.DataFrame):
     resolved = df[df["is_resolved"]].copy()
     if resolved.empty:
         return None
+    if "exit_reason" in resolved.columns:
+        resolved = resolved[~resolved["exit_reason"].isin(SPOT_EXCLUDED_EXIT_REASONS)]
+    if resolved.empty:
+        return None
 
     fig = px.scatter(
         resolved,
@@ -671,6 +718,10 @@ def build_rr_scatter(df: pd.DataFrame):
 
 def build_zone_strength(df: pd.DataFrame):
     resolved = df[df["is_resolved"]].copy()
+    if resolved.empty:
+        return None
+    if "exit_reason" in resolved.columns:
+        resolved = resolved[~resolved["exit_reason"].isin(SPOT_EXCLUDED_EXIT_REASONS)]
     if resolved.empty:
         return None
 
@@ -699,7 +750,9 @@ def build_cluster_breakdown(df: pd.DataFrame):
 
     summary = []
     for cluster_id, group in df.groupby(df["correlation_cluster_id"].fillna("single")):
-        resolved_group = group[group["is_resolved"]]
+        resolved_group = group[group["is_outcome"]]
+        if "exit_reason" in resolved_group.columns:
+            resolved_group = resolved_group[~resolved_group["exit_reason"].isin(SPOT_EXCLUDED_EXIT_REASONS)]
         summary.append(
             {
                 "cluster_id": cluster_id,
@@ -713,6 +766,7 @@ def build_cluster_breakdown(df: pd.DataFrame):
     return pd.DataFrame(summary).sort_values("aggregate_pnl_usd", ascending=False)
 
 
+
 # ---------------------------------------------------------------------------
 # FUTURES — data loading + helpers
 # ---------------------------------------------------------------------------
@@ -720,20 +774,12 @@ def build_cluster_breakdown(df: pd.DataFrame):
 
 def load_futures_data() -> pd.DataFrame:
     """Load futures trades from Supabase (trades_futures table). Returns empty DataFrame on error."""
-    try:
-        _t0 = time.perf_counter()
-        snapshot = get_fresh_snapshot()
-        log_timing(
-            f"[TIMING] dashboard.load_futures_data.get_fresh_snapshot: {(time.perf_counter() - _t0) * 1000:.0f}ms"
-        )
-        rows = list(snapshot.get("futures_rows") or [])
-        with global_state.lock:
-            global_state.futures_rows = rows
-    except Exception as exc:
-        st.error("Failed to load futures trades from Supabase.")
-        st.exception(exc)
-        return pd.DataFrame()
-
+    rows = _fetch_snapshot_rows(
+        key="futures_rows",
+        state_attr="futures_rows",
+        timing_label="dashboard.load_futures_data.get_fresh_snapshot",
+        error_title="Failed to load futures trades from Supabase.",
+    )
     if not rows:
         return pd.DataFrame()
 
@@ -3328,33 +3374,24 @@ def main():
         st.divider()
 
         # Load raw rows (not the processed DataFrames) so we have all original fields
-        try:
-            _t0 = time.perf_counter()
-            snapshot = get_fresh_snapshot()
-            log_timing(
-                f"[TIMING] dashboard.tab_open.get_fresh_snapshot.spot: {(time.perf_counter() - _t0) * 1000:.0f}ms"
+        _spot_rows = (
+            _fetch_snapshot_rows(
+                key="spot_rows",
+                state_attr="spot_rows",
+                timing_label="dashboard.tab_open.get_fresh_snapshot.spot",
+                error_title="Failed to load spot trades for Open Positions:",
             )
-            _spot_rows = list(snapshot.get("spot_rows") or [])
-            with global_state.lock:
-                global_state.spot_rows = _spot_rows
-        except Exception as exc:
-            st.error("Failed to load spot trades for Open Positions:")
-            st.exception(exc)
-            _spot_rows = []
-
-        try:
-            _t0 = time.perf_counter()
-            snapshot = get_fresh_snapshot()
-            log_timing(
-                f"[TIMING] dashboard.tab_open.get_fresh_snapshot.futures: {(time.perf_counter() - _t0) * 1000:.0f}ms"
+            or []
+        )
+        _futures_rows = (
+            _fetch_snapshot_rows(
+                key="futures_rows",
+                state_attr="futures_rows",
+                timing_label="dashboard.tab_open.get_fresh_snapshot.futures",
+                error_title="Failed to load futures trades for Open Positions:",
             )
-            _futures_rows = list(snapshot.get("futures_rows") or [])
-            with global_state.lock:
-                global_state.futures_rows = _futures_rows
-        except Exception as exc:
-            st.error("Failed to load futures trades for Open Positions:")
-            st.exception(exc)
-            _futures_rows = []
+            or []
+        )
 
         render_open_positions_tab(_spot_rows, _futures_rows)
 
@@ -3815,11 +3852,15 @@ def main():
 
                 # ── Dust Balances Indicator (Read-Only) ───────────────────
                 _dust_summary = None
+                _ex_open_failed = False
                 try:
                     from core.utils.tokocrypto_dust import (
                         classify_and_aggregate_dust,
                         DUST_CANDIDATE,
                         ACTIVE_POSITION_RESIDUAL,
+                        PENDING_ENTRY,
+                        LOCKED_BALANCE,
+                        RECONCILIATION_REQUIRED,
                         UNVERIFIED,
                         DISCLAIMER_TEXT,
                     )
@@ -3830,6 +3871,7 @@ def main():
                             _ex_open = _toko_client.get_open_orders()
                         except Exception:
                             _ex_open = None
+                            _ex_open_failed = True
 
                     _db_trades = toko_df.to_dict("records") if not toko_df.empty else []
                     _dust_summary = classify_and_aggregate_dust(
@@ -3848,6 +3890,18 @@ def main():
                         "Deteksi saldo kecil residu untuk dipertimbangkan konversi manual di aplikasi Tokocrypto."
                     )
 
+                    if _ex_open_failed:
+                        st.warning(
+                            "⚠️ Gagal memverifikasi open orders dari exchange. Status saldo diverifikasi secara fail-closed."
+                        )
+
+                    _protected_count = (
+                        _dust_summary.active_residual_count
+                        + _dust_summary.pending_entry_count
+                        + _dust_summary.locked_balance_count
+                        + _dust_summary.reconciliation_count
+                    )
+
                     dc1, dc2, dc3 = st.columns(3)
                     dc1.metric(
                         "Total Debu Bebas (Eligible)",
@@ -3856,7 +3910,7 @@ def main():
                     )
                     dc2.metric(
                         "Residu Terkait Posisi/Order",
-                        f"{_dust_summary.active_residual_count} aset",
+                        f"{_protected_count} aset",
                         delta="Dilindungi (Jangan ditukar)",
                         delta_color="off",
                     )
@@ -3869,24 +3923,28 @@ def main():
 
                     _dust_table = []
                     for _ditem in _dust_summary.items:
-                        _badge = (
-                            "🟢 DUST_CANDIDATE"
-                            if _ditem.classification == DUST_CANDIDATE
-                            else (
-                                "🟡 ACTIVE_POSITION_RESIDUAL"
-                                if _ditem.classification == ACTIVE_POSITION_RESIDUAL
-                                else "⚪ UNVERIFIED"
-                            )
-                        )
+                        if _ditem.classification == DUST_CANDIDATE:
+                            _badge = "🟢 DUST_CANDIDATE"
+                        elif _ditem.classification == PENDING_ENTRY:
+                            _badge = "🔵 PENDING_ENTRY"
+                        elif _ditem.classification == ACTIVE_POSITION_RESIDUAL:
+                            _badge = "🟡 ACTIVE_POSITION_RESIDUAL"
+                        elif _ditem.classification == LOCKED_BALANCE:
+                            _badge = "🟠 LOCKED_BALANCE"
+                        elif _ditem.classification == RECONCILIATION_REQUIRED:
+                            _badge = "🔴 RECONCILIATION_REQUIRED"
+                        else:
+                            _badge = "⚪ UNVERIFIED"
+
                         _v_str = (
                             f"Rp {_ditem.estimated_value_idr:,.0f}"
                             if _ditem.estimated_value_idr is not None
-                            else "—"
+                            else "UNKNOWN"
                         )
                         _p_str = (
                             f"Rp {_ditem.price_idr:,.2f}"
                             if _ditem.price_idr is not None
-                            else "—"
+                            else "UNKNOWN"
                         )
                         _note = _ditem.warning or _ditem.reason or "—"
                         _dust_table.append(
@@ -3906,7 +3964,10 @@ def main():
                         use_container_width=True,
                         hide_index=True,
                     )
-                    st.caption(f"ℹ️ *{DISCLAIMER_TEXT}*")
+                    _eval_time = _dust_summary.evaluated_at[:19].replace("T", " ")
+                    st.caption(
+                        f"ℹ️ *{DISCLAIMER_TEXT}* | Status Data: Live API ({_eval_time} UTC)"
+                    )
 
             # ── Anomaly panel (always visible) ────────────────────────────
             if not toko_df.empty and "has_anomaly" in toko_df.columns:

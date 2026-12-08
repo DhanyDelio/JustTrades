@@ -30,12 +30,29 @@ import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-try:
-    from dotenv import load_dotenv
+def _is_test_runtime() -> bool:
+    if os.getenv("APP_ENV", "").strip().lower() == "test":
+        return True
+    if os.getenv("TESTING", "").strip().lower() in ("true", "1"):
+        return True
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return True
+    if "pytest" in sys.modules:
+        return True
+    for arg in sys.argv:
+        base = os.path.basename(arg).lower()
+        if "unittest" in arg or "pytest" in arg or "test" in base:
+            return True
+    return False
 
-    load_dotenv()
-except ImportError:
-    pass
+
+if not _is_test_runtime():
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except ImportError:
+        pass
 
 # ---------------------------------------------------------------------------
 # Config
@@ -58,6 +75,35 @@ SL_BUFFER_TIERS = [
 
 MIN_NOTIONAL_IDR = 20_000.0
 _PROPOSE_LOCK = threading.Lock()
+
+
+def is_toko_executor_enabled() -> tuple[bool, str]:
+    """
+    Fail-closed execution & production-activation gate for Tokocrypto executor.
+    1. Requires `ENABLE_TOKO` explicitly set to `'1'` (default `'0'`).
+    2. Hard Gate (Stage 1.1 Section 4): prohibits `ENABLE_TOKO=1` unless
+       `TOKO_PRODUCTION_ACTIVATION_UNLOCKED` is also `'1'` (locked until OQ-01..OQ-12B,
+       Phase A schema/RPCs, controlled migrations, and production compatibility are verified).
+    """
+    raw_enable = os.environ.get("ENABLE_TOKO")
+    if raw_enable is None or raw_enable.strip() != "1":
+        return False, "ENABLE_TOKO != '1' (fail-closed default '0')"
+    raw_unlock = os.environ.get("TOKO_PRODUCTION_ACTIVATION_UNLOCKED")
+    if raw_unlock is None or raw_unlock.strip() != "1":
+        return (
+            False,
+            "TOKO_PRODUCTION_ACTIVATION_GATE locked (ENABLE_TOKO=1 forbidden until "
+            "OQ-01..OQ-12B, Phase A schema/RPCs, controlled migrations, and production "
+            "compatibility are verified)",
+        )
+    return True, "OK"
+
+
+def require_toko_executor_enabled(caller: str = "tokocrypto_executor") -> None:
+    allowed, reason = is_toko_executor_enabled()
+    if not allowed:
+        print(f"  [GUARD] Tokocrypto executor refused ({caller}): {reason}", flush=True)
+        raise SystemExit(1)
 
 
 def calculate_available_slots(
@@ -208,6 +254,12 @@ def cmd_check_positions() -> None:
     - Handles anomalies (CRITICAL_ANOMALY, STUCK_COUNTERPART, etc.)
     - Sends Telegram alerts via _send_toko_telegram
     """
+    if (
+        not _is_test_runtime()
+        or "ENABLE_TOKO" in os.environ
+        or "TOKO_PRODUCTION_ACTIVATION_UNLOCKED" in os.environ
+    ):
+        require_toko_executor_enabled("cmd_check_positions")
     print(f"\n{'='*50}", flush=True)
     print("  TOKOCRYPTO — CHECK POSITIONS", flush=True)
     print(f"{'='*50}", flush=True)
@@ -233,6 +285,12 @@ def cmd_check_positions() -> None:
 
 def cmd_propose() -> None:
     """Serialize slot and IDR accounting between propose threads in this process."""
+    if (
+        not _is_test_runtime()
+        or "ENABLE_TOKO" in os.environ
+        or "TOKO_PRODUCTION_ACTIVATION_UNLOCKED" in os.environ
+    ):
+        require_toko_executor_enabled("cmd_propose")
     if not _PROPOSE_LOCK.acquire(blocking=False):
         print(
             "  [GUARD] A propose cycle is already running in this process; skipping.",
@@ -327,7 +385,7 @@ def _cmd_propose_locked() -> None:
             get_reserved_budget,
             sync_budget_reservations_from_db,
         )
-        sync_budget_reservations_from_db(open_trades)
+        sync_budget_reservations_from_db(db_trades, is_full_snapshot=True)
 
         # Calculate committed capital from filled positions only (to prevent double counting with idr_locked)
         committed_idr = 0.0
@@ -335,21 +393,42 @@ def _cmd_propose_locked() -> None:
         for t in open_trades:
             st = str(t.get("entry_status", "")).upper()
             if st == "FILLED":
-                t_price = float(t.get("entry_fill_price") or t.get("entry_price") or 0.0)
-                t_qty = float(t.get("entry_qty") or 0.0)
-                t_notional = t_price * t_qty
-                if t_notional <= 0.0:
-                    t_notional = float(t.get("entry_notional_idr") or t.get("slot_size_idr") or 0.0)
+                exec_quote = float(t.get("entry_executed_quote_idr") or 0.0)
+                if exec_quote > 0.0:
+                    t_notional = exec_quote
+                else:
+                    t_price = float(t.get("entry_fill_price") or t.get("entry_price") or 0.0)
+                    t_qty = float(t.get("entry_executed_qty") or t.get("entry_qty") or 0.0)
+                    t_notional = t_price * t_qty
+                    if t_notional <= 0.0:
+                        t_notional = float(t.get("entry_notional_idr") or t.get("slot_size_idr") or 0.0)
                 if t_notional <= 0.0:
                     has_unverified = True
                 committed_idr += max(0.0, t_notional)
-            elif st in ("RECONCILIATION_REQUIRED", "ENTRY_SUBMISSION_UNKNOWN", "ENTRY_SUBMISSION_PENDING"):
+            elif st == "PARTIALLY_FILLED":
+                part_quote = float(t.get("entry_executed_quote_idr") or 0.0)
+                if part_quote <= 0.0:
+                    p_px = float(t.get("entry_fill_price") or t.get("entry_price") or 0.0)
+                    p_qty = float(t.get("entry_executed_qty") or 0.0)
+                    part_quote = p_px * p_qty
+                if part_quote <= 0.0:
+                    has_unverified = True
+                committed_idr += max(0.0, part_quote)
+            elif st in (
+                "RECONCILIATION_REQUIRED",
+                "ENTRY_SUBMISSION_UNKNOWN",
+                "ENTRY_SUBMISSION_PENDING",
+                "ENTRY_CANCEL_PENDING",
+            ):
                 res_amt = float(t.get("entry_notional_idr") or t.get("slot_size_idr") or 0.0)
                 if res_amt <= 0.0:
                     t_p = float(t.get("entry_price") or 0.0)
                     t_q = float(t.get("entry_qty") or 0.0)
                     res_amt = t_p * t_q
-                if res_amt <= 0.0:
+                exec_quote_pend = float(t.get("entry_executed_quote_idr") or 0.0)
+                if exec_quote_pend > 0.0:
+                    committed_idr += exec_quote_pend
+                elif res_amt <= 0.0:
                     has_unverified = True
 
         if has_unverified:
@@ -518,6 +597,12 @@ def cmd_diagnostic() -> None:
     Read-only diagnostic: displays wallet balance, MAX_OPEN_POSITIONS, dynamic allocation,
     open positions, and available slots without scanning or placing any orders.
     """
+    if (
+        not _is_test_runtime()
+        or "ENABLE_TOKO" in os.environ
+        or "TOKO_PRODUCTION_ACTIVATION_UNLOCKED" in os.environ
+    ):
+        require_toko_executor_enabled("cmd_diagnostic")
     print(f"\n{'='*50}", flush=True)
     print("  TOKOCRYPTO — ALLOCATION DIAGNOSTIC", flush=True)
     print(f"{'='*50}", flush=True)
@@ -609,6 +694,7 @@ def main() -> None:
         help="Read-only diagnostic of wallet balance, slots, and allocation",
     )
     args = parser.parse_args()
+    require_toko_executor_enabled("main")
 
     if args.check_positions:
         cmd_check_positions()

@@ -12,8 +12,13 @@ services:
     env_file:
       - .env
     volumes:
-      - ./.env:/app/.env
+      - ./.env:/app/.env:ro
       - ./ml/models:/app/ml/models
+    environment:
+      - ENABLE_SPOT=0
+      - ENABLE_FUTURES=0
+      - ENABLE_TOKO=0
+      - TOKO_PRODUCTION_ACTIVATION_UNLOCKED=0
     command: ["python", "ml/train_v2.py"]
     restart: "no"
     profiles: ["tools"]
@@ -24,8 +29,13 @@ services:
     env_file:
       - .env
     volumes:
-      - ./.env:/app/.env
+      - ./.env:/app/.env:ro
       - ./data_cache:/app/data_cache
+    environment:
+      - ENABLE_SPOT=0
+      - ENABLE_FUTURES=0
+      - ENABLE_TOKO=0
+      - TOKO_PRODUCTION_ACTIVATION_UNLOCKED=0
     command: ["python", "swing_trade.py"]
     restart: "no"
     profiles: ["tools"]
@@ -36,7 +46,12 @@ services:
     env_file:
       - .env
     volumes:
-      - ./.env:/app/.env
+      - ./.env:/app/.env:ro
+    environment:
+      - ENABLE_SPOT=0
+      - ENABLE_FUTURES=0
+      - ENABLE_TOKO=0
+      - TOKO_PRODUCTION_ACTIVATION_UNLOCKED=0
     command: ["python", "ml/audit_model.py"]
     restart: "no"
     profiles: ["tools"]

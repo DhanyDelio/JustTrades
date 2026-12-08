@@ -50,3 +50,20 @@ CREATE INDEX IF NOT EXISTS idx_toko_symbol       ON trades_tokocrypto (symbol);
 CREATE INDEX IF NOT EXISTS idx_toko_open_time    ON trades_tokocrypto (open_time DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_toko_entry_order  ON trades_tokocrypto (entry_order_id);
 CREATE INDEX IF NOT EXISTS idx_toko_b_list_id    ON trades_tokocrypto (b_order_list_id);
+
+-- ── Kepatuhan Supabase Data API (Pasca-30 Oktober 2026) ─────────────
+-- 1. Aktifkan Row Level Security (Defense-in-depth: fail-closed untuk role publik)
+ALTER TABLE trades_tokocrypto ENABLE ROW LEVEL SECURITY;
+
+-- 2. Hak Akses Data API Eksplisit (Least Privilege)
+-- Bot dan dashboard JustTrades mengakses database menggunakan SUPABASE_SERVICE_KEY (service_role).
+-- service_role memiliki atribut BYPASSRLS di PostgreSQL, namun memerlukan GRANT eksplisit
+-- agar PostgREST mengekspos tabel ini ke Data API.
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE trades_tokocrypto TO service_role;
+
+-- 3. Hak Akses Sequence Spesifik Tabel Ini
+-- Hindari GRANT ALL ON ALL SEQUENCES IN SCHEMA public; batasi hanya pada sequence tabel ini.
+GRANT USAGE, SELECT ON SEQUENCE trades_tokocrypto_id_seq TO service_role;
+
+-- 4. Reload schema cache PostgREST
+NOTIFY pgrst, 'reload schema';

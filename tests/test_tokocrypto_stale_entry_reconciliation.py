@@ -31,6 +31,53 @@ from core.executors.tokocrypto_position_monitor import TokocryptoPositionMonitor
 from tokocrypto_executor import calculate_available_slots
 
 
+def _mock_claim_ok(entry_order_id, claim_token, **_kwargs):
+    return {
+        "status": "CLAIMED",
+        "entry_order_id": entry_order_id,
+        "claim_token": claim_token,
+    }
+
+
+def _mock_phase_a_transition_ok(entry_order_id, **kwargs):
+    return {
+        "status": "UPDATED",
+        "entry_order_id": entry_order_id,
+        "current_entry_status": kwargs.get("target_entry_status"),
+        "current_exit_status": kwargs.get("target_exit_status", "OPEN"),
+        "current_oco_state": kwargs.get("target_oco_state"),
+    }
+
+
+def _mock_cancel_claim_ok(entry_order_id, owner, lease_ttl_sec=60):
+    return {
+        "status": "CLAIMED",
+        "entry_order_id": entry_order_id,
+        "cancel_token": f"lease-tok-{entry_order_id}",
+        "owner": owner,
+        "lease_ttl_sec": lease_ttl_sec,
+    }
+
+
+def _mock_cancel_verify_ok(entry_order_id, cancel_token, min_remaining_sec=15):
+    return {
+        "status": "VALID",
+        "valid": True,
+        "entry_order_id": entry_order_id,
+        "remaining_sec": 55,
+    }
+
+
+def _mock_cancel_finalize_ok(entry_order_id, cancel_token, **kwargs):
+    return {
+        "status": "FINALIZED",
+        "entry_order_id": entry_order_id,
+        "current_entry_status": kwargs.get("target_entry_status"),
+        "current_exit_status": kwargs.get("target_exit_status", "OPEN"),
+        "current_oco_state": kwargs.get("target_oco_state"),
+    }
+
+
 class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
 
     def setUp(self):
@@ -42,6 +89,25 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
         self.mock_client = MagicMock(spec=TokocryptoClient)
         self.mock_client.normalize_symbol = lambda s: s
         self.mock_client.get_open_orders.return_value = []
+        self.mock_client.get_order_history.return_value = []
+        self.mock_client.get_order_trades.return_value = []
+        self.mock_client.get_symbols.return_value = [
+            *(
+                {"symbol": s}
+                for s in (
+                    "FLOKI_IDR",
+                    "DOGS_IDR",
+                    "BTC_IDR",
+                    "ETH_IDR",
+                    "BNB_IDR",
+                    "SOL_IDR",
+                    "ASTER_IDR",
+                    "SUI_IDR",
+                )
+            ),
+            {"symbol": "SOL_IDR_5", "base_asset": "SOL5", "quote_asset": "IDR"},
+            {"symbol": "SOL_IDR_6", "base_asset": "SOL6", "quote_asset": "IDR"},
+        ]
         self.executor = TokocryptoOrderExecutor(
             self.mock_client,
             supervised=False,
@@ -49,6 +115,24 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
             dry_run=False,
         )
         self.monitor = TokocryptoPositionMonitor(self.mock_client, self.executor)
+        self._patch_write_ready = patch(
+            "core.executors.tokocrypto_position_monitor.verify_tokocrypto_write_readiness",
+            return_value=(True, "OK"),
+        )
+        self._patch_write_ready.start()
+        self.addCleanup(self._patch_write_ready.stop)
+        self._patch_cancel_claim = patch(
+            "core.executors.tokocrypto_position_monitor.claim_tokocrypto_stale_entry_cancel",
+            side_effect=_mock_cancel_claim_ok,
+        )
+        self._patch_cancel_claim.start()
+        self.addCleanup(self._patch_cancel_claim.stop)
+        self._patch_cancel_verify = patch(
+            "core.executors.tokocrypto_position_monitor.verify_tokocrypto_stale_entry_cancel",
+            side_effect=_mock_cancel_verify_ok,
+        )
+        self._patch_cancel_verify.start()
+        self.addCleanup(self._patch_cancel_verify.stop)
 
     # -------------------------------------------------------------------------
     # 1. Order belum stale
@@ -177,7 +261,10 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
     # -------------------------------------------------------------------------
     # 2b. Evaluasi 5 fixture audit melalui monitor
     # -------------------------------------------------------------------------
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch(
+        "core.executors.tokocrypto_position_monitor.finalize_tokocrypto_stale_entry_cancel",
+        side_effect=_mock_cancel_finalize_ok,
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_02b_five_audit_fixtures_monitor_evaluation(self, mock_tg, mock_update):
         """All 5 audit fixtures are safely evaluated: ETH & XRP cleanup candidates, FLOKI review, ASTER & HBAR observe."""
@@ -200,6 +287,7 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
                 "entry_status": "NEW",
                 "exit_status": "OPEN",
                 "entry_price": entry_p,
+                "entry_qty": 1.0,
                 "open_time": (now - timedelta(days=age_d)).isoformat(),
             }
             self.mock_client.get_order_detail.return_value = {
@@ -226,6 +314,7 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
                 "entry_status": "NEW",
                 "exit_status": "OPEN",
                 "entry_price": entry_p,
+                "entry_qty": 1.0,
                 "open_time": (now - timedelta(days=age_d)).isoformat(),
             }
             # Initial detail (status=0) followed by verified canceled detail (status=3) if canceled
@@ -240,13 +329,13 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
                     with patch.object(self.executor, "cancel_order", return_value=True) as mock_cancel:
                         self.monitor._check_one(trade, verbose=True)
                         if should_cancel:
-                            mock_cancel.assert_called_once_with(sym, oid)
+                            mock_cancel.assert_called_once_with(sym, oid, trade=trade)
                             mock_update.assert_called_once()
-                            call_payload = mock_update.call_args[0][1]
-                            self.assertEqual(call_payload["entry_status"], "CANCELED")
-                            self.assertEqual(call_payload["exit_status"], "CANCELED")
+                            call_payload = mock_update.call_args.kwargs
+                            self.assertEqual(call_payload["target_entry_status"], "CANCELED")
+                            self.assertEqual(call_payload["target_exit_status"], "CANCELED")
                             self.assertTrue(call_payload["exit_reason"].startswith("STALE_ENTRY_CANCELED"))
-                            self.assertIn("raw_exit_detail", call_payload)
+                            self.assertIsNotNone(call_payload["raw_exit_detail"])
                         else:
                             mock_cancel.assert_not_called()
                             mock_update.assert_not_called()
@@ -254,7 +343,10 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
     # -------------------------------------------------------------------------
     # 3. Cancel zero-fill yang terverifikasi (Kandidat >= 20% & audit Supabase lengkap)
     # -------------------------------------------------------------------------
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch(
+        "core.executors.tokocrypto_position_monitor.finalize_tokocrypto_stale_entry_cancel",
+        side_effect=_mock_cancel_finalize_ok,
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_03_verified_zero_fill_cancellation(self, mock_tg, mock_update):
         """Verified cancel with 0 fill updates DB with full audit trail and releases slot."""
@@ -272,6 +364,7 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
             "entry_status": "NEW",
             "exit_status": "OPEN",
             "entry_price": 40000000.0,
+            "entry_qty": 0.01,
             "open_time": (now - timedelta(days=5)).isoformat(),
         }
 
@@ -290,14 +383,15 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
             with patch.dict("os.environ", env):
                 with patch.object(self.executor, "cancel_order", return_value=True) as mock_cancel:
                     self.monitor._check_one(trade, verbose=True)
-                    mock_cancel.assert_called_once_with(sym, oid)
+                    mock_cancel.assert_called_once_with(sym, oid, trade=trade)
 
         mock_update.assert_called_once()
-        called_oid, payload = mock_update.call_args[0]
+        called_oid = mock_update.call_args.args[0]
+        payload = mock_update.call_args.kwargs
         self.assertEqual(called_oid, oid)
         # 1. Compatible terminal statuses
-        self.assertEqual(payload["entry_status"], "CANCELED")
-        self.assertEqual(payload["exit_status"], "CANCELED")
+        self.assertEqual(payload["target_entry_status"], "CANCELED")
+        self.assertEqual(payload["target_exit_status"], "CANCELED")
         # 2. Descriptive exit_reason
         self.assertTrue(payload["exit_reason"].startswith("STALE_ENTRY_CANCELED"))
         self.assertIn("5.0d", payload["exit_reason"])
@@ -321,7 +415,10 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
     # -------------------------------------------------------------------------
     # 3b. Boundary umur (2.999d vs 3.0d) dan jarak (19.999% vs 20.0%) pada Monitor
     # -------------------------------------------------------------------------
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch(
+        "core.executors.tokocrypto_position_monitor.finalize_tokocrypto_stale_entry_cancel",
+        side_effect=_mock_cancel_finalize_ok,
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_03b_monitor_age_and_distance_boundaries(self, mock_tg, mock_update):
         """Monitor boundary testing: 2.999d vs 3.0d and 19.999% vs 20.0%."""
@@ -335,6 +432,7 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
             "entry_status": "NEW",
             "exit_status": "OPEN",
             "entry_price": 40000000.0,
+            "entry_qty": 0.01,
             "open_time": (now - timedelta(days=2.999)).isoformat(),
         }
         self.mock_client.get_order_detail.return_value = {
@@ -357,6 +455,7 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
             "entry_status": "NEW",
             "exit_status": "OPEN",
             "entry_price": 40000000.0,
+            "entry_qty": 0.01,
             "open_time": (now - timedelta(days=3.0)).isoformat(),
         }
         self.mock_client.get_order_detail.return_value = {
@@ -379,6 +478,7 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
             "entry_status": "NEW",
             "exit_status": "OPEN",
             "entry_price": 40000000.0,
+            "entry_qty": 0.01,
             "open_time": (now - timedelta(days=3.0)).isoformat(),
         }
         self.mock_client.get_order_detail.side_effect = [
@@ -389,25 +489,30 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
         with patch.dict("os.environ", env):
             with patch.object(self.executor, "cancel_order", return_value=True) as mock_cancel:
                 self.monitor._check_one(trade_20pct, verbose=True)
-                mock_cancel.assert_called_once_with("ETH_IDR", "3103")
+                mock_cancel.assert_called_once_with("ETH_IDR", "3103", trade=trade_20pct)
                 mock_update.assert_called_once()
-                call_payload = mock_update.call_args[0][1]
-                self.assertEqual(call_payload["entry_status"], "CANCELED")
-                self.assertEqual(call_payload["exit_status"], "CANCELED")
+                call_payload = mock_update.call_args.kwargs
+                self.assertEqual(call_payload["target_entry_status"], "CANCELED")
+                self.assertEqual(call_payload["target_exit_status"], "CANCELED")
 
     # -------------------------------------------------------------------------
     # 4. Cancel raced dengan partial fill atau full fill
     # -------------------------------------------------------------------------
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch("core.executors.tokocrypto_position_monitor.claim_tokocrypto_oco_submission", side_effect=_mock_claim_ok)
+    @patch(
+        "core.executors.tokocrypto_position_monitor.finalize_tokocrypto_stale_entry_cancel",
+        side_effect=_mock_cancel_finalize_ok,
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
-    def test_04_cancel_raced_with_partial_fill_and_full_fill(self, mock_tg, mock_update):
-        """Cancel races with partial fill or full fill: routed to OCO, not zero-fill cancel."""
+    def test_04_cancel_raced_with_partial_fill_and_full_fill(self, mock_tg, mock_update, _mock_claim):
+        """Cancel races with partial fill or full fill: never zero-fill canceled."""
         from core.clients import tokocrypto_order_executor as order_executor_module
 
         now = datetime.now(timezone.utc)
         env = {"TOKO_STALE_ENTRY_AUTO_CANCEL_ENABLED": "1"}
 
-        # Subtest 4a: Partial Fill Race (status=3 CANCELED, but executedQty=0.005)
+        # Subtest 4a: Partial Fill Race (status=3 CANCELED, executedQty=50000 < entry_qty=100000)
+        # Under Phase A contract, terminal partial fill routes to RECONCILIATION_REQUIRED (never zero-fill CANCELED).
         sym = "FLOKI_IDR"
         oid = "4001"
         mark_entry_submission_active(sym)
@@ -417,32 +522,57 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
             "entry_status": "NEW",
             "exit_status": "OPEN",
             "entry_price": 2.0,
+            "entry_qty": 100000.0,
             "open_time": (now - timedelta(days=6)).isoformat(),
             "tp_price": 2.5,
             "sl_price": 1.8,
         }
         self.mock_client.get_order_detail.side_effect = [
             {"orderId": oid, "status": 0, "executedQty": "0", "price": "2.0"},
-            {"orderId": oid, "status": 3, "executedQty": "50000", "executedPrice": "2.0"},
+            {
+                "orderId": oid,
+                "status": 3,
+                "executedQty": "50000",
+                "executedPrice": "2.0",
+                "cfxFee": "0",
+                "taxFee": "0",
+                "taxFeeAsset": "IDR",
+                "time": 1700000000000,
+            },
         ]
-        self.mock_client.get_ticker.return_value = 2.8  # +40% (>= 30% cancel candidate)
+        sym_mock = MagicMock()
+        sym_mock.base_asset = "FLOKI"
+        sym_mock.step_size = 1.0
+        self.mock_client.get_symbol.return_value = sym_mock
+        self.mock_client.get_order_trades.return_value = [
+            {
+                "tradeId": 40011,
+                "orderId": oid,
+                "symbol": sym,
+                "qty": "50000",
+                "price": "2.0",
+                "commission": "0",
+                "commissionAsset": "IDR",
+                "isBuyer": True,
+            }
+        ]
+        self.mock_client.get_ticker.return_value = 2.8  # +40% (>= 20% cancel candidate)
 
         with patch.object(self.monitor, "_validate_stale_setup", return_value={"zone_valid": False}):
             with patch.dict("os.environ", env):
                 with patch.object(self.executor, "cancel_order", return_value=True):
                     with patch.object(self.executor, "place_oco", return_value={"orderListId": 888}) as mock_oco:
                         self.monitor._check_one(trade_partial, verbose=True)
-                        # place_oco must be called to protect partial fill
-                        mock_oco.assert_called_once()
-                        self.assertEqual(mock_oco.call_args[0][0]["entry_qty"], 50000.0)
+                        mock_oco.assert_not_called()
 
-        # Slot must NOT be zero-fill released since position is open!
-        # First call updates entry_status="FILLED" for partial fill
-        first_db_call = mock_update.call_args_list[0][0][1]
-        self.assertEqual(first_db_call["entry_status"], "FILLED")
-        self.assertNotIn("exit_status", first_db_call)
+        # Slot must NOT be zero-fill released since partial fill occurred!
+        self.assertIn(sym, order_executor_module._ACTIVE_ENTRY_SUBMISSIONS)
+        first_db_call = mock_update.call_args_list[0].kwargs
+        self.assertEqual(first_db_call["target_entry_status"], "RECONCILIATION_REQUIRED")
+        self.assertEqual(first_db_call["target_exit_status"], "OPEN")
+        self.assertEqual(str(first_db_call["executed_qty"]), "50000")
 
-        # Subtest 4b: Full Fill Race (status=2 FILLED, executedQty=100000)
+        # Subtest 4b: Full Fill Race (status=2 FILLED, executedQty=100000 == entry_qty=100000)
         mock_update.reset_mock()
         oid_full = "4002"
         trade_full = {
@@ -451,13 +581,35 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
             "entry_status": "NEW",
             "exit_status": "OPEN",
             "entry_price": 2.0,
+            "entry_qty": 100000.0,
             "open_time": (now - timedelta(days=6)).isoformat(),
             "tp_price": 2.5,
             "sl_price": 1.8,
         }
         self.mock_client.get_order_detail.side_effect = [
             {"orderId": oid_full, "status": 0, "executedQty": "0", "price": "2.0"},
-            {"orderId": oid_full, "status": 2, "executedQty": "100000", "executedPrice": "2.0"},
+            {
+                "orderId": oid_full,
+                "status": 2,
+                "executedQty": "100000",
+                "executedPrice": "2.0",
+                "cfxFee": "0",
+                "taxFee": "0",
+                "taxFeeAsset": "IDR",
+                "time": 1700000000000,
+            },
+        ]
+        self.mock_client.get_order_trades.return_value = [
+            {
+                "tradeId": 40021,
+                "orderId": oid_full,
+                "symbol": sym,
+                "qty": "100000",
+                "price": "2.0",
+                "commission": "0",
+                "commissionAsset": "IDR",
+                "isBuyer": True,
+            }
         ]
         with patch.object(self.monitor, "_validate_stale_setup", return_value={"zone_valid": False}):
             with patch.dict("os.environ", env):
@@ -467,9 +619,9 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
                         mock_oco.assert_called_once()
                         self.assertEqual(mock_oco.call_args[0][0]["entry_qty"], 100000.0)
 
-        first_db_call = mock_update.call_args_list[0][0][1]
-        self.assertEqual(first_db_call["entry_status"], "FILLED")
-        self.assertEqual(first_db_call["entry_qty"], 100000.0)
+        first_db_call = mock_update.call_args_list[0].kwargs
+        self.assertEqual(first_db_call["target_entry_status"], "FILLED")
+        self.assertEqual(str(first_db_call["executed_qty"]), "100000")
 
     # -------------------------------------------------------------------------
     # 5. Cancel timeout dan status pasca-cancel tak bisa diverifikasi
@@ -642,10 +794,10 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
     # -------------------------------------------------------------------------
     # 7. Update database gagal setelah cancel terkonfirmasi
     # -------------------------------------------------------------------------
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch("core.executors.tokocrypto_position_monitor.finalize_tokocrypto_stale_entry_cancel")
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_07_db_update_fails_after_confirmed_cancel(self, mock_tg, mock_update):
-        """If DB update throws exception after cancel, release_entry_submission is NOT called."""
+        """If Phase A RPC fails/returns UNKNOWN after cancel, release_entry_submission is NOT called."""
         from core.clients import tokocrypto_order_executor as order_executor_module
 
         now = datetime.now(timezone.utc)
@@ -659,6 +811,7 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
             "entry_status": "NEW",
             "exit_status": "OPEN",
             "entry_price": 40000000.0,
+            "entry_qty": 0.01,
             "open_time": (now - timedelta(days=5)).isoformat(),
         }
         self.mock_client.get_order_detail.side_effect = [
@@ -667,25 +820,28 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
         ]
         self.mock_client.get_ticker.return_value = 54000000.0  # +35% (>= 30%)
 
-        mock_update.side_effect = RuntimeError("Supabase connection dropped (PGRST 500)")
+        mock_update.return_value = {"status": "UNKNOWN", "reason": "Supabase connection dropped (PGRST 500)"}
 
         env = {"TOKO_STALE_ENTRY_AUTO_CANCEL_ENABLED": "1"}
         with patch.object(self.monitor, "_validate_stale_setup", return_value={"zone_valid": False}):
             with patch.dict("os.environ", env):
                 with patch.object(self.executor, "cancel_order", return_value=True):
-                    with self.assertRaises(RuntimeError):
-                        self.monitor._check_one(trade, verbose=True)
+                    self.monitor._check_one(trade, verbose=True)
 
-        # Slot MUST NOT be released when DB update failed
+        # Slot MUST NOT be released when DB RPC returned UNKNOWN
         self.assertIn(sym, order_executor_module._ACTIVE_ENTRY_SUBMISSIONS)
 
     # -------------------------------------------------------------------------
     # 8. Status terminal dengan executedQty > 0
     # -------------------------------------------------------------------------
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch("core.executors.tokocrypto_position_monitor.claim_tokocrypto_oco_submission", side_effect=_mock_claim_ok)
+    @patch(
+        "core.executors.tokocrypto_position_monitor.transition_tokocrypto_phase_a_entry",
+        side_effect=_mock_phase_a_transition_ok,
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
-    def test_08_terminal_status_with_executed_qty_positive(self, mock_tg, mock_update):
-        """Terminal statuses 5 (REJECTED) and 6 (EXPIRED) with executedQty > 0 route to fill/OCO."""
+    def test_08_terminal_status_with_executed_qty_positive(self, mock_tg, mock_update, _mock_claim):
+        """Terminal statuses 5 (REJECTED) and 6 (EXPIRED) with partial executedQty > 0 route to RECONCILIATION_REQUIRED (never zero-fill cancel)."""
         from core.clients import tokocrypto_order_executor as order_executor_module
 
         now = datetime.now(timezone.utc)
@@ -711,18 +867,37 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
                 "status": code,
                 "executedQty": "0.02",
                 "executedPrice": "2000000",
+                "cfxFee": "0",
+                "taxFee": "0",
+                "taxFeeAsset": "IDR",
                 "time": 1700000000000,
             }
+            sym_mock = MagicMock()
+            sym_mock.base_asset = "SOL"
+            sym_mock.step_size = 0.001
+            self.mock_client.get_symbol.return_value = sym_mock
+            self.mock_client.get_order_trades.return_value = [
+                {
+                    "tradeId": int(oid),
+                    "orderId": oid,
+                    "symbol": sym,
+                    "qty": "0.02",
+                    "price": "2000000",
+                    "commission": "0",
+                    "commissionAsset": "IDR",
+                    "isBuyer": True,
+                }
+            ]
             with patch.object(self.executor, "place_oco", return_value={"orderListId": 999}) as mock_oco:
                 self.monitor._check_one(trade, verbose=True)
-                mock_oco.assert_called_once()
-                self.assertEqual(mock_oco.call_args[0][0]["entry_qty"], 0.02)
+                mock_oco.assert_not_called()
 
-            # DB update must have set entry_status to FILLED, NOT terminal cancellation
-            first_db_payload = mock_update.call_args_list[0][0][1]
-            self.assertEqual(first_db_payload["entry_status"], "FILLED")
-            self.assertEqual(first_db_payload["entry_qty"], 0.02)
-            self.assertNotIn("exit_status", first_db_payload)
+            # Under Phase A SQL contract, terminal partial fill routes to RECONCILIATION_REQUIRED and retains slot
+            first_db_payload = mock_update.call_args_list[0].kwargs
+            self.assertEqual(first_db_payload["target_entry_status"], "RECONCILIATION_REQUIRED")
+            self.assertEqual(first_db_payload["target_exit_status"], "OPEN")
+            self.assertEqual(str(first_db_payload["executed_qty"]), "0.02")
+            self.assertIn(sym, order_executor_module._ACTIVE_ENTRY_SUBMISSIONS)
 
     # -------------------------------------------------------------------------
     # 8b. Slot penuh (5/5) tidak memicu cancel paksa atau double submit
@@ -758,7 +933,10 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
     # -------------------------------------------------------------------------
     # 9. Pencegahan cancel berulang dan pelepasan slot ganda
     # -------------------------------------------------------------------------
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch(
+        "core.executors.tokocrypto_position_monitor.transition_tokocrypto_phase_a_entry",
+        side_effect=_mock_phase_a_transition_ok,
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_09_prevent_repeated_cancel_and_double_slot_release(self, mock_tg, mock_update):
         """If order is already CANCELED on exchange (status=3), no repeat cancel is sent."""
@@ -775,6 +953,7 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
             "entry_status": "NEW",  # DB row still says NEW from prior failed DB update
             "exit_status": "OPEN",
             "entry_price": 40000000.0,
+            "entry_qty": 0.01,
             "open_time": (now - timedelta(days=5)).isoformat(),
         }
         # Exchange ALREADY reports status 3 (CANCELED) with 0 fill
@@ -792,19 +971,26 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
                 # Must NOT call cancel_order again!
                 mock_cancel.assert_not_called()
 
-        # DB must be updated cleanly
+        # DB must be updated cleanly via Phase A RPC
         mock_update.assert_called_once()
-        self.assertEqual(mock_update.call_args[0][1]["entry_status"], "CANCELED")
-        self.assertEqual(mock_update.call_args[0][1]["exit_status"], "CANCELED")
+        self.assertEqual(mock_update.call_args.kwargs["target_entry_status"], "CANCELED")
+        self.assertEqual(mock_update.call_args.kwargs["target_exit_status"], "CANCELED")
         # Slot released
         self.assertNotIn(sym, order_executor_module._ACTIVE_ENTRY_SUBMISSIONS)
 
     # -------------------------------------------------------------------------
     # 10. Memastikan jalur posisi terisi memanggil mekanisme proteksi OCO yang tepat
     # -------------------------------------------------------------------------
+    @patch("core.executors.tokocrypto_position_monitor.claim_tokocrypto_oco_submission", side_effect=_mock_claim_ok)
+    @patch(
+        "core.executors.tokocrypto_position_monitor.transition_tokocrypto_phase_a_entry",
+        side_effect=_mock_phase_a_transition_ok,
+    )
     @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
-    def test_10_filled_position_invokes_oco_protection_safely(self, mock_tg, mock_update):
+    def test_10_filled_position_invokes_oco_protection_safely(
+        self, mock_tg, mock_update, _mock_phase_a, _mock_claim
+    ):
         """When an entry is confirmed filled, it invokes place_oco with exact quantity."""
         oid = "10001"
         trade = {
@@ -823,8 +1009,27 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
             "status": 2,
             "executedQty": "0.0005",
             "executedPrice": "1000000000",
+            "cfxFee": "0",
+            "taxFee": "0",
+            "taxFeeAsset": "IDR",
             "time": 1700000000000,
         }
+        sym_mock = MagicMock()
+        sym_mock.base_asset = "BTC"
+        sym_mock.step_size = 0.00001
+        self.mock_client.get_symbol.return_value = sym_mock
+        self.mock_client.get_order_trades.return_value = [
+            {
+                "tradeId": 100011,
+                "orderId": oid,
+                "symbol": "BTC_IDR",
+                "qty": "0.0005",
+                "price": "1000000000",
+                "commission": "0",
+                "commissionAsset": "IDR",
+                "isBuyer": True,
+            }
+        ]
         self.mock_client.get_open_orders.return_value = []
 
         with patch.object(self.executor, "place_oco", return_value={"orderListId": 5555}) as mock_place_oco:
@@ -860,9 +1065,12 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
         ]
         self.assertFalse(self.executor.has_active_position("BNB_IDR"))
 
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch(
+        "core.executors.tokocrypto_position_monitor.transition_tokocrypto_to_reconciliation_required",
+        return_value={"status": "UPDATED", "oco_state": "RECONCILIATION_REQUIRED"},
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
-    def test_first_filled_bnb_position_remains_untouched(self, mock_tg, mock_update):
+    def test_first_filled_bnb_position_remains_untouched(self, mock_tg, mock_escalate):
         """A legacy FILLED row with no child IDs is reconciled, never blindly retried."""
         first_trade = {
             "symbol": "BNB_IDR",
@@ -878,10 +1086,9 @@ class TestTokocryptoStaleEntryReconciliation(unittest.TestCase):
         self.mock_client.get_open_orders.return_value = []
         self.monitor._check_one(first_trade, verbose=True)
 
-        mock_update.assert_called_once()
-        self.assertEqual(
-            mock_update.call_args.args[1]["oco_state"], "RECONCILIATION_REQUIRED"
-        )
+        mock_escalate.assert_called_once()
+        self.assertEqual(mock_escalate.call_args.args[0], "917603053")
+        self.assertEqual(mock_escalate.call_args.kwargs.get("expected_oco_state"), "OCO_PLACEMENT_FAILED")
         self.mock_client.get_order_detail.assert_not_called()
 
 

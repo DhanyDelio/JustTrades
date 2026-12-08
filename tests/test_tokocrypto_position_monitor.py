@@ -268,10 +268,13 @@ class TestTokocryptoPositionMonitor(unittest.TestCase):
         )
         self.assertTrue(backfilled)
 
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch(
+        "core.executors.tokocrypto_position_monitor.transition_tokocrypto_to_reconciliation_required",
+        return_value={"status": "UPDATED", "oco_state": "RECONCILIATION_REQUIRED"},
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_legacy_filled_position_without_lifecycle_marker_requires_reconciliation(
-        self, mock_tg, mock_update
+        self, mock_tg, mock_escalate
     ):
         """
         A legacy row without a durable pre-submit marker is ambiguous after restart
@@ -296,12 +299,9 @@ class TestTokocryptoPositionMonitor(unittest.TestCase):
         ) as mock_place_oco:
             self.monitor._check_one(trade, verbose=False)
             mock_place_oco.assert_not_called()
-        self.assertTrue(
-            any(
-                call.args[1].get("oco_state") == "RECONCILIATION_REQUIRED"
-                for call in mock_update.call_args_list
-            )
-        )
+        mock_escalate.assert_called_once()
+        self.assertEqual(mock_escalate.call_args.args[0], "917510994")
+        self.assertIsNone(mock_escalate.call_args.kwargs.get("expected_oco_state"))
 
 
 if __name__ == "__main__":

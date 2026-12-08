@@ -153,6 +153,26 @@ class TestDatabaseSafetyGuard(unittest.TestCase):
                 sbc.claim_tokocrypto_recovery("123", {"oco_state": "SL_RECOVERY_IN_PROGRESS"})
             with self.assertRaises(RuntimeError):
                 sbc.transition_tokocrypto_state("123", "SL_RECOVERY_IN_PROGRESS", "RECONCILIATION_REQUIRED")
+            with self.assertRaises(RuntimeError):
+                sbc.claim_tokocrypto_oco_submission("123", "tok_test_12345678")
+            with self.assertRaises(RuntimeError):
+                sbc.finalize_tokocrypto_oco_claim("123", "tok_test_12345678", "EXECUTING")
+            with self.assertRaises(RuntimeError):
+                sbc.verify_tokocrypto_oco_claim("123", "tok_test_12345678")
+            with self.assertRaises(RuntimeError):
+                sbc.backfill_tokocrypto_discovered_oco("123", "tp_1", "sl_1")
+            with self.assertRaises(RuntimeError):
+                sbc.transition_tokocrypto_to_reconciliation_required("123", expected_oco_state="OCO_NOT_ATTEMPTED")
+            with self.assertRaises(RuntimeError):
+                sbc.transition_tokocrypto_phase_a_entry("123", ["NEW"], "CANCELED", exchange_verified_zero_fill=True)
+            with self.assertRaises(RuntimeError):
+                sbc.claim_tokocrypto_stale_entry_cancel("123", "worker-test")
+            with self.assertRaises(RuntimeError):
+                sbc.verify_tokocrypto_stale_entry_cancel("123", "tok_cancel_12345678")
+            with self.assertRaises(RuntimeError):
+                sbc.reclaim_tokocrypto_stale_entry_cancel("123", "worker-test-2")
+            with self.assertRaises(RuntimeError):
+                sbc.finalize_tokocrypto_stale_entry_cancel("123", "tok_cancel_12345678", "CANCELED", exchange_verified_zero_fill=True)
 
     # -------------------------------------------------------------------------
     # 8. Skrip migrasi: tidak dapat melakukan mutasi tanpa otorisasi eksplisit
@@ -407,6 +427,157 @@ class TestDatabaseSafetyGuard(unittest.TestCase):
                 upd_res = tbl.update({"exit_price": 1050.0})
                 self.assertEqual(upd_res, {"status": "ok"})
                 mock_table.update.assert_called_once_with({"exit_price": 1050.0})
+
+    # -------------------------------------------------------------------------
+    # 19. Test processes never read .env secrets on import (ADV2-01)
+    # -------------------------------------------------------------------------
+    def test_19_test_environment_never_loads_dotenv_secrets(self):
+        """Importing supabase_client and tokocrypto_executor in test mode must not load .env."""
+        import tempfile
+
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        with tempfile.TemporaryDirectory(prefix="dotenv_guard_") as tmpdir:
+            dotenv_file = Path(tmpdir) / ".env"
+            dotenv_file.write_text(
+                "SENTINEL_DOTENV_SECRET_V2=should_never_be_loaded\n"
+                "TOKOCRYPTO_API_KEY=fake_dotenv_toko_key_v2\n",
+                encoding="utf-8",
+            )
+            code = (
+                "import os, sys\n"
+                f"sys.path.insert(0, {repo_root!r})\n"
+                "import services.supabase_client\n"
+                "import tokocrypto_executor\n"
+                "leaked_1 = os.environ.get('SENTINEL_DOTENV_SECRET_V2')\n"
+                "leaked_2 = os.environ.get('TOKOCRYPTO_API_KEY')\n"
+                "if leaked_1 is not None or leaked_2 is not None:\n"
+                "    sys.stderr.write(f'LEAKED: {leaked_1!r}, {leaked_2!r}\\n')\n"
+                "    sys.exit(91)\n"
+                "sys.exit(0)\n"
+            )
+            clean_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": os.environ.get("HOME", tmpdir),
+                "TMPDIR": tmpdir,
+                "MPLCONFIGDIR": tmpdir,
+                "APP_ENV": "test",
+                "TESTING": "1",
+            }
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=tmpdir,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Test process loaded .env secrets unexpectedly (rc={proc.returncode}): {proc.stderr}",
+            )
+
+    # -------------------------------------------------------------------------
+    # 20. Transitive imports, import orders, child processes & prod precedence (V3-01)
+    # -------------------------------------------------------------------------
+    def test_20_transitive_imports_and_env_precedence_across_import_orders(self):
+        """All import orders block .env in test/child processes while preserving prod precedence."""
+        import tempfile
+
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        with tempfile.TemporaryDirectory(prefix="dotenv_v3_") as tmpdir:
+            dotenv_file = Path(tmpdir) / ".env"
+            dotenv_file.write_text(
+                "SENTINEL_DOTENV_SECRET_V3=leaked_from_dotenv\n"
+                "TOKOCRYPTO_API_KEY=dotenv_toko_key_v3\n"
+                "TELEGRAM_BOT_TOKEN=dotenv_tg_token_v3\n",
+                encoding="utf-8",
+            )
+
+            import_orders = [
+                ["core.paper_trade_executor", "services.supabase_client"],
+                ["core.clients.tokocrypto_order_executor", "core.executors.tokocrypto_position_monitor"],
+                ["scripts.migration_to_supabase", "tokocrypto_executor"],
+                ["scripts.tokocrypto_diagnostics", "services.supabase_client"],
+            ]
+            for idx, mods in enumerate(import_orders):
+                imp_lines = "\n".join(f"import {m}" for m in mods)
+                extra_call = ""
+                if "scripts.tokocrypto_diagnostics" in mods:
+                    extra_call = (
+                        "from unittest.mock import patch, MagicMock\n"
+                        "with patch('scripts.tokocrypto_diagnostics.TokocryptoClient.build') as mb:\n"
+                        "    mc = MagicMock(); mc.ping.return_value = True; mc.has_credentials = False\n"
+                        "    mb.return_value = mc\n"
+                        "    sys.argv = ['tokocrypto_diagnostics.py']\n"
+                        "    scripts.tokocrypto_diagnostics.main()\n"
+                    )
+                code = (
+                    "import os, sys\n"
+                    f"sys.path.insert(0, {repo_root!r})\n"
+                    f"{imp_lines}\n"
+                    f"{extra_call}"
+                    "for k in ('SENTINEL_DOTENV_SECRET_V3', 'TOKOCRYPTO_API_KEY', 'TELEGRAM_BOT_TOKEN'):\n"
+                    "    if os.environ.get(k) is not None:\n"
+                    "        sys.stderr.write(f'LEAKED {k}={os.environ.get(k)!r}\\n')\n"
+                    "        sys.exit(92)\n"
+                    "sys.exit(0)\n"
+                )
+                # Alternate between APP_ENV=test and PYTEST_CURRENT_TEST child-process marker
+                env_cfg = {
+                    "PATH": os.environ.get("PATH", ""),
+                    "HOME": os.environ.get("HOME", tmpdir),
+                    "TMPDIR": tmpdir,
+                    "MPLCONFIGDIR": tmpdir,
+                }
+                if idx % 2 == 0:
+                    env_cfg["APP_ENV"] = "test"
+                else:
+                    env_cfg["PYTEST_CURRENT_TEST"] = "tests/test_child.py::test_x (call)"
+
+                proc = subprocess.run(
+                    [sys.executable, "-c", code],
+                    cwd=tmpdir,
+                    env=env_cfg,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"Import order {mods} leaked .env (rc={proc.returncode}): {proc.stderr}",
+                )
+
+            # Verify non-test runtime loads .env for unset vars while explicit env overrides .env
+            prod_code = (
+                "import os, sys\n"
+                "sys.argv = ['tokocrypto_executor.py']\n"
+                f"sys.path.insert(0, {repo_root!r})\n"
+                "import services.supabase_client as sbc\n"
+                "assert not sbc.is_test_environment(), 'Should not be test env'\n"
+                "assert os.environ.get('SENTINEL_DOTENV_SECRET_V3') == 'leaked_from_dotenv'\n"
+                "assert os.environ.get('TOKOCRYPTO_API_KEY') == 'explicit_caller_key'\n"
+                "sys.exit(0)\n"
+            )
+            prod_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": os.environ.get("HOME", tmpdir),
+                "TMPDIR": tmpdir,
+                "MPLCONFIGDIR": tmpdir,
+                "APP_ENV": "production",
+                "TOKOCRYPTO_API_KEY": "explicit_caller_key",
+            }
+            prod_proc = subprocess.run(
+                [sys.executable, "-c", prod_code],
+                cwd=tmpdir,
+                env=prod_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                prod_proc.returncode,
+                0,
+                f"Production .env precedence check failed (rc={prod_proc.returncode}): {prod_proc.stderr}",
+            )
 
 
 # =============================================================================

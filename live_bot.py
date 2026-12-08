@@ -39,11 +39,27 @@ import pytz
 # Interval: 1 hour (matches previous GitHub Actions cron schedule)
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", 3600))
 
-# ── Pipeline flags ────────────────────────────────────────────────
-# Set via environment to disable one pipeline without rebuilding
-ENABLE_SPOT    = os.environ.get("ENABLE_SPOT", "1") == "1"
-ENABLE_FUTURES = os.environ.get("ENABLE_FUTURES", "1") == "1"
-ENABLE_TOKO    = os.environ.get("ENABLE_TOKO", "0") == "1"
+# ── Pipeline flags (STRICT FAIL-CLOSED: default "0", only exact "1" enables) ──
+# Missing, empty, whitespace, "0", "true", "yes", or invalid strings MUST stay False.
+# Furthermore, ENABLE_TOKO=1 is hard-gated by TOKO_PRODUCTION_ACTIVATION_UNLOCKED=1
+# (forbidden until OQ-01..OQ-12B, Phase A schema/RPCs, controlled migrations, and
+# production compatibility are verified).
+def is_pipeline_enabled(env_var: str) -> bool:
+    raw = os.environ.get(env_var)
+    if raw is None:
+        return False
+    return raw.strip() == "1"
+
+
+def is_toko_production_activation_unlocked() -> bool:
+    return is_pipeline_enabled("ENABLE_TOKO") and is_pipeline_enabled(
+        "TOKO_PRODUCTION_ACTIVATION_UNLOCKED"
+    )
+
+
+ENABLE_SPOT    = is_pipeline_enabled("ENABLE_SPOT")
+ENABLE_FUTURES = is_pipeline_enabled("ENABLE_FUTURES")
+ENABLE_TOKO    = is_toko_production_activation_unlocked()
 
 # Exit code produced by executors when exchange is down (maintenance/outage)
 _RC_MAINTENANCE = 2
@@ -199,26 +215,39 @@ def run_cycle() -> float:
     print(f"[{timestamp} WIB] Starting Trading Cycle", flush=True)
     print(f"{'=' * 60}\n", flush=True)
 
+    spot_enabled    = is_pipeline_enabled("ENABLE_SPOT")
+    futures_enabled = is_pipeline_enabled("ENABLE_FUTURES")
+    toko_requested  = is_pipeline_enabled("ENABLE_TOKO")
+    toko_enabled    = is_toko_production_activation_unlocked()
+
     spot_status    = _STATUS_SUCCESS
     futures_status = _STATUS_SUCCESS
     toko_status    = _STATUS_SUCCESS
 
-    if ENABLE_SPOT:
+    if spot_enabled:
         spot_status = run_spot_pipeline()
     else:
-        print("[SKIP] Spot pipeline disabled (ENABLE_SPOT=0)", flush=True)
+        print("[SKIP] Spot pipeline disabled (ENABLE_SPOT != '1')", flush=True)
         spot_status = "DISABLED"
 
-    if ENABLE_FUTURES:
+    if futures_enabled:
         futures_status = run_futures_pipeline()
     else:
-        print("[SKIP] Futures pipeline disabled (ENABLE_FUTURES=0)", flush=True)
+        print("[SKIP] Futures pipeline disabled (ENABLE_FUTURES != '1')", flush=True)
         futures_status = "DISABLED"
 
-    if ENABLE_TOKO:
+    if toko_enabled:
         toko_status = run_tokocrypto_pipeline()
+    elif toko_requested:
+        print(
+            "[HARD GATE BLOCKED] ENABLE_TOKO=1 rejected: OQ-01..OQ-12B catalog verification, "
+            "Phase A schema/RPC verification, controlled migration execution, and production "
+            "compatibility proof are required before unlocking TOKO_PRODUCTION_ACTIVATION_UNLOCKED=1.",
+            flush=True,
+        )
+        toko_status = "BLOCKED (Activation Gate)"
     else:
-        print("[SKIP] Tokocrypto pipeline disabled (ENABLE_TOKO=0)", flush=True)
+        print("[SKIP] Tokocrypto pipeline disabled (ENABLE_TOKO != '1')", flush=True)
         toko_status = "DISABLED"
 
     # ── Kirim Telegram alert jika ada outage (sekali per cycle) ──────
@@ -258,7 +287,9 @@ def run_cycle() -> float:
             last_seen_at=completed_utc.isoformat(),
             next_expected_at=next_hour_wib.isoformat(),
         )
-        send_heartbeat()
+        # Do NOT mutate public.trades_spot (`send_heartbeat`) when Spot pipeline is disabled.
+        if spot_enabled:
+            send_heartbeat()
         print(
             f"💓 [HEARTBEAT] last_seen={completed_wib.strftime('%H:%M:%S')} WIB  "
             f"next_expected={next_hour_wib.strftime('%H:%M:%S')} WIB  "
@@ -288,10 +319,14 @@ def run_cycle() -> float:
 
 
 def main():
+    spot_on = is_pipeline_enabled("ENABLE_SPOT")
+    futures_on = is_pipeline_enabled("ENABLE_FUTURES")
+    toko_on = is_toko_production_activation_unlocked()
     print("=" * 60, flush=True)
     print("  Live Trading Bot — Production Mode (24/7)", flush=True)
-    print(f"  Spot Pipeline:    {'ENABLED (ML v2 Shadow)' if ENABLE_SPOT else 'DISABLED'}", flush=True)
-    print(f"  Futures Pipeline: {'ENABLED (Rule-Based)' if ENABLE_FUTURES else 'DISABLED'}", flush=True)
+    print(f"  Spot Pipeline:    {'ENABLED (ML v3 Shadow)' if spot_on else 'DISABLED'}", flush=True)
+    print(f"  Futures Pipeline: {'ENABLED (Rule-Based)' if futures_on else 'DISABLED'}", flush=True)
+    print(f"  Toko Pipeline:    {'ENABLED (Phase A)' if toko_on else 'DISABLED'}", flush=True)
     print(f"  Sleep mode:       Aligned to top of next hour (WIB)", flush=True)
     print(f"  Outage handling:  rc=2 → skip pipeline, Telegram alert, heartbeat sent", flush=True)
     print("=" * 60, flush=True)

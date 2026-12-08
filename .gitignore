@@ -1,5 +1,7 @@
 # ── Secrets — JANGAN PERNAH commit ──────────────────────────────────────────
 .env
+.env.*
+!.env.example
 
 # ── Trade logs (data sensitif, disimpan di Supabase) ─────────────────────────
 trade_log.json
@@ -25,9 +27,14 @@ dist/
 build/
 .eggs/
 
-# ── Logs ─────────────────────────────────────────────────────────────────────
+# ── Logs & Persistent Runtime State (dipisahkan dari source deployment) ─────
+logs/
 *.log
 position_listener.pid
+data/logs/
+data/pid/
+data/json/tokocrypto_dust_state.json
+data/json/*.tmp
 
 # ── macOS ─────────────────────────────────────────────────────────────────────
 .DS_Store

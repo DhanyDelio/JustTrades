@@ -34,13 +34,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
 import os
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from services.supabase_client import is_test_environment
+
+if not is_test_environment():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
 
 SPOT_LOG_PATH    = Path(__file__).resolve().parent / "trade_log.json"
 FUTURES_LOG_PATH = Path(__file__).resolve().parent / "trade_futures.json"
@@ -63,28 +70,16 @@ def _assert_safe_migration_environment() -> None:
 
 
 def get_supabase_client():
-    try:
-        from supabase import create_client, Client
-    except ImportError:
-        print("❌  supabase-py not installed.")
-        print("    pip3 install supabase --break-system-packages")
-        sys.exit(1)
+    """
+    Return the shared guarded Supabase client from services.supabase_client.
 
-    url = os.getenv("SUPABASE_URL", "").strip()
-    key = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    Reuses the central strict environment-to-credential binding, TEST_SUPABASE_*
+    isolation policy, explicit PostgREST timeout configuration, and _GuardedClient
+    write-safety wrapper instead of bypassing them with an independent create_client().
+    """
+    from services.supabase_client import get_client
 
-    if not url or not key:
-        print("❌  SUPABASE_URL and SUPABASE_SERVICE_KEY must be set in .env")
-        sys.exit(1)
-
-    placeholders = ("your_", "paste_", "replace_", "changeme", "<project")
-    for p in placeholders:
-        if p in url.lower() or p in key.lower():
-            print(f"❌  .env still contains placeholder values — fill in real credentials.")
-            sys.exit(1)
-
-    from services.supabase_client import _GuardedClient
-    return _GuardedClient(create_client(url, key))
+    return get_client()
 
 
 # ---------------------------------------------------------------------------

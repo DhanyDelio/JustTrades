@@ -70,6 +70,15 @@ def _mock_client(tick=100.0, step=0.001, min_qty=0.001, min_notional=10_000.0):
         }
 
     client.get_order_detail.side_effect = _default_order_detail
+    client.get_open_orders.return_value = []
+    client.get_order_history.return_value = []
+    client.get_order_trades.return_value = []
+    client.get_symbols.return_value = [
+        {"symbol": "BTC_IDR", "base_asset": "BTC", "quote_asset": "IDR"},
+        {"symbol": "ETH_IDR", "base_asset": "ETH", "quote_asset": "IDR"},
+        {"symbol": "SOL_IDR", "base_asset": "SOL", "quote_asset": "IDR"},
+        {"symbol": "POL_IDR", "base_asset": "POL", "quote_asset": "IDR"},
+    ]
     return client, sym
 
 
@@ -101,7 +110,10 @@ def _base_trade(**kwargs):
         "tp_price": 1_030_000.0,
         "sl_price": 970_000.0,
         "entry_qty": 0.02,
+        "verified_net_qty": "0.02",
+        "reconciliation_status": "PROVEN_NON_BASE",
         "entry_fill_price": 1_000_000.0,
+        "entry_fill_time": 1700000000000,
         "entry_notional_idr": 20_000.0,
     }
     defaults.update(kwargs)
@@ -287,26 +299,71 @@ class TestQueryOcoState(unittest.TestCase):
 # ===========================================================================
 
 
+def _claimed_trade(executor: TokocryptoOrderExecutor, trade: dict) -> dict:
+    t = {
+        **trade,
+        "oco_state": "OCO_NOT_ATTEMPTED",
+        "tp_order_id": "",
+        "sl_order_id": "",
+        "b_order_list_id": "",
+    }
+    with patch(
+        "core.clients.tokocrypto_order_executor.claim_oco_submission",
+        return_value=True,
+    ), patch(
+        "core.clients.tokocrypto_order_executor.claim_tokocrypto_oco_submission",
+        side_effect=lambda oid, claim_token, **_kw: {
+            "status": "CLAIMED",
+            "entry_order_id": oid,
+            "claim_token": claim_token,
+        },
+    ):
+        ok, claimed, _ = executor.acquire_oco_claim(t)
+        assert ok and claimed is not None
+        return claimed
+
+
+@patch(
+    "core.clients.tokocrypto_order_executor.finalize_tokocrypto_oco_claim",
+    side_effect=lambda oid, tok, st, **kw: {
+        "status": "FINALIZED",
+        "entry_order_id": oid,
+        "oco_state": st,
+        "claim_token": tok,
+        "kwargs": kw,
+    },
+)
+@patch(
+    "core.clients.tokocrypto_order_executor.verify_tokocrypto_oco_claim",
+    side_effect=lambda oid, tok: {
+        "status": "CONFIRMED",
+        "entry_order_id": oid,
+        "claim_token": tok,
+        "oco_state": "OCO_SUBMISSION_PENDING",
+    },
+)
 @patch("core.clients.tokocrypto_order_executor.update_tokocrypto_by_order_id")
 @patch("core.clients.tokocrypto_order_executor.upsert_tokocrypto")
 @patch("core.clients.tokocrypto_order_executor._send_toko_telegram")
 class TestPlaceOco(unittest.TestCase):
 
-    def test_tp_le_ref_price_returns_none(self, mock_tg, mock_up, mock_upd):
+    def test_tp_le_ref_price_returns_none(self, mock_tg, mock_up, mock_upd, _mock_ver, _mock_fin):
         """OCO constraint violated (tp <= ref_price) → returns None, no exchange call."""
         executor, client, sym = _make_executor(supervised=False, dry_run=False)
+        client.get_balance.return_value.free = 0.02
         # tp_price=1_030_000 but ref/ticker = 1_050_000 (above tp)
         client.get_ticker.return_value = 1_050_000.0
-        trade = _base_trade(tp_price=1_030_000.0, sl_price=970_000.0)
+        trade = _claimed_trade(executor, _base_trade(tp_price=1_030_000.0, sl_price=970_000.0))
         result = executor.place_oco(trade)
         self.assertIsNone(result)
         client._signed_post.assert_not_called()
 
-    def test_supervised_n_aborts(self, mock_tg, mock_up, mock_upd):
+    def test_supervised_n_aborts(self, mock_tg, mock_up, mock_upd, _mock_ver, _mock_fin):
         """supervised=True, _confirm returns False → returns None, no _signed_post."""
         executor, client, sym = _make_executor(supervised=True, dry_run=False)
+        client.get_balance.return_value.free = 0.02
         client.get_ticker.return_value = 1_000_000.0  # ref inside tp/sl spread
-        trade = _base_trade(tp_price=1_030_000.0, sl_price=970_000.0)
+        trade = _claimed_trade(executor, _base_trade(tp_price=1_030_000.0, sl_price=970_000.0))
         with patch(
             "core.clients.tokocrypto_order_executor._confirm", return_value=False
         ):
@@ -314,9 +371,10 @@ class TestPlaceOco(unittest.TestCase):
         self.assertIsNone(result)
         client._signed_post.assert_not_called()
 
-    def test_place_oco_borderlistid_at_root(self, mock_tg, mock_up, mock_upd):
+    def test_place_oco_borderlistid_at_root(self, mock_tg, mock_up, mock_upd, _mock_ver, mock_fin):
         """bOrderListId at root of response is parsed and saved as EXECUTING."""
         executor, client, sym = _make_executor(supervised=False, dry_run=False)
+        client.get_balance.return_value.free = 0.02
         client.get_ticker.return_value = 1_000_000.0
         client._signed_post.return_value = {
             "code": 0,
@@ -329,23 +387,27 @@ class TestPlaceOco(unittest.TestCase):
                 ],
             },
         }
-        trade = _base_trade(
-            entry_order_id="9999", tp_price=1_030_000.0, sl_price=970_000.0
+        trade = _claimed_trade(
+            executor,
+            _base_trade(
+                entry_order_id="9999", tp_price=1_030_000.0, sl_price=970_000.0
+            ),
         )
         resp = executor.place_oco(trade)
         self.assertIsNotNone(resp)
-        mock_upd.assert_called_once()
-        call_entry_oid, payload = mock_upd.call_args[0]
-        self.assertEqual(call_entry_oid, "9999")
-        self.assertEqual(payload["b_order_list_id"], "25208289734")
-        self.assertEqual(payload["tp_order_id"], "917549739")
-        self.assertEqual(payload["sl_order_id"], "917549740")
-        self.assertEqual(payload["oco_state"], "EXECUTING")
+        mock_fin.assert_called_once()
+        call_args = mock_fin.call_args
+        self.assertEqual(call_args.args[0], "9999")
+        self.assertEqual(call_args.args[2], "EXECUTING")
+        self.assertEqual(call_args.kwargs["b_order_list_id"], "25208289734")
+        self.assertEqual(call_args.kwargs["tp_order_id"], "917549739")
+        self.assertEqual(call_args.kwargs["sl_order_id"], "917549740")
         mock_tg.assert_called_once()
 
-    def test_place_oco_borderlistid_in_child_orders(self, mock_tg, mock_up, mock_upd):
+    def test_place_oco_borderlistid_in_child_orders(self, mock_tg, mock_up, mock_upd, _mock_ver, mock_fin):
         """bOrderListId absent at root but present in orders[0] is successfully parsed."""
         executor, client, sym = _make_executor(supervised=False, dry_run=False)
+        client.get_balance.return_value.free = 0.02
         client.get_ticker.return_value = 1_000_000.0
         client._signed_post.return_value = {
             "code": 0,
@@ -357,23 +419,27 @@ class TestPlaceOco(unittest.TestCase):
                 ],
             },
         }
-        trade = _base_trade(
-            entry_order_id="8888", tp_price=1_030_000.0, sl_price=970_000.0
+        trade = _claimed_trade(
+            executor,
+            _base_trade(
+                entry_order_id="8888", tp_price=1_030_000.0, sl_price=970_000.0
+            ),
         )
         resp = executor.place_oco(trade)
         self.assertIsNotNone(resp)
-        mock_upd.assert_called_once()
-        call_entry_oid, payload = mock_upd.call_args[0]
-        self.assertEqual(call_entry_oid, "8888")
-        self.assertEqual(payload["b_order_list_id"], "25208291196")
-        self.assertEqual(payload["tp_order_id"], "917549756")
-        self.assertEqual(payload["sl_order_id"], "917549757")
-        self.assertEqual(payload["oco_state"], "EXECUTING")
+        mock_fin.assert_called_once()
+        call_args = mock_fin.call_args
+        self.assertEqual(call_args.args[0], "8888")
+        self.assertEqual(call_args.args[2], "EXECUTING")
+        self.assertEqual(call_args.kwargs["b_order_list_id"], "25208291196")
+        self.assertEqual(call_args.kwargs["tp_order_id"], "917549756")
+        self.assertEqual(call_args.kwargs["sl_order_id"], "917549757")
         mock_tg.assert_called_once()
 
-    def test_place_oco_orderlistid_fallback(self, mock_tg, mock_up, mock_upd):
+    def test_place_oco_orderlistid_fallback(self, mock_tg, mock_up, mock_upd, _mock_ver, mock_fin):
         """orderListId naming fallback is supported both at root and inside orders."""
         executor, client, sym = _make_executor(supervised=False, dry_run=False)
+        client.get_balance.return_value.free = 0.02
         client.get_ticker.return_value = 1_000_000.0
         client._signed_post.return_value = {
             "orderListId": "777888",
@@ -382,20 +448,24 @@ class TestPlaceOco(unittest.TestCase):
                 {"orderId": "222"},
             ],
         }
-        trade = _base_trade(
-            entry_order_id="7777", tp_price=1_030_000.0, sl_price=970_000.0
+        trade = _claimed_trade(
+            executor,
+            _base_trade(
+                entry_order_id="7777", tp_price=1_030_000.0, sl_price=970_000.0
+            ),
         )
         resp = executor.place_oco(trade)
         self.assertIsNotNone(resp)
-        _, payload = mock_upd.call_args[0]
-        self.assertEqual(payload["b_order_list_id"], "777888")
-        self.assertEqual(payload["oco_state"], "EXECUTING")
+        call_args = mock_fin.call_args
+        self.assertEqual(call_args.kwargs["b_order_list_id"], "777888")
+        self.assertEqual(call_args.args[2], "EXECUTING")
 
     def test_place_oco_missing_list_id_still_sets_executing(
-        self, mock_tg, mock_up, mock_upd
+        self, mock_tg, mock_up, mock_upd, _mock_ver, mock_fin
     ):
         """Missing list id gracefully defaults to empty string without raising, state is EXECUTING."""
         executor, client, sym = _make_executor(supervised=False, dry_run=False)
+        client.get_balance.return_value.free = 0.02
         client.get_ticker.return_value = 1_000_000.0
         client._signed_post.return_value = {
             "orders": [
@@ -403,16 +473,19 @@ class TestPlaceOco(unittest.TestCase):
                 {"orderId": "222"},
             ],
         }
-        trade = _base_trade(
-            entry_order_id="6666", tp_price=1_030_000.0, sl_price=970_000.0
+        trade = _claimed_trade(
+            executor,
+            _base_trade(
+                entry_order_id="6666", tp_price=1_030_000.0, sl_price=970_000.0
+            ),
         )
         resp = executor.place_oco(trade)
         self.assertIsNotNone(resp)
-        _, payload = mock_upd.call_args[0]
-        self.assertEqual(payload["b_order_list_id"], "")
-        self.assertEqual(payload["tp_order_id"], "111")
-        self.assertEqual(payload["sl_order_id"], "222")
-        self.assertEqual(payload["oco_state"], "EXECUTING")
+        call_args = mock_fin.call_args
+        self.assertEqual(call_args.kwargs["b_order_list_id"], "")
+        self.assertEqual(call_args.kwargs["tp_order_id"], "111")
+        self.assertEqual(call_args.kwargs["sl_order_id"], "222")
+        self.assertEqual(call_args.args[2], "EXECUTING")
 
 
 # ===========================================================================

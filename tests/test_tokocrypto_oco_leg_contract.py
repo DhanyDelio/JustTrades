@@ -86,6 +86,14 @@ class TestTokocryptoOCOLegContract(unittest.TestCase):
         bal_mock.free = 1.0
         self.mock_client.get_balance.return_value = bal_mock
         self.mock_client.get_ticker.return_value = 1000000.0
+        self.mock_client.get_open_orders.return_value = []
+        self.mock_client.get_order_history.return_value = []
+        self.mock_client.get_order_trades.return_value = []
+        self.mock_client.get_symbols.return_value = [
+            {"symbol": "BTC_IDR", "base_asset": "BTC", "quote_asset": "IDR"},
+            {"symbol": "ETH_IDR", "base_asset": "ETH", "quote_asset": "IDR"},
+            {"symbol": "POL_IDR", "base_asset": "POL", "quote_asset": "IDR"},
+        ]
 
         self.executor = TokocryptoOrderExecutor(
             self.mock_client,
@@ -99,7 +107,10 @@ class TestTokocryptoOCOLegContract(unittest.TestCase):
             "entry_order_id": "9999",
             "entry_price": 1000000.0,
             "entry_fill_price": 1000000.0,
+            "entry_fill_time": 1700000000000,
             "entry_qty": 0.05,
+            "verified_net_qty": "0.05",
+            "reconciliation_status": "PROVEN_NON_BASE",
             "tp_price": 1050000.0,
             "sl_price": 950000.0,
             "tp_order_id": "TP_101",
@@ -426,9 +437,49 @@ class TestTokocryptoOCOLegContract(unittest.TestCase):
     # Group F: place_oco Leg Disambiguation
     # =========================================================================
 
-    @patch("core.clients.tokocrypto_order_executor.update_tokocrypto_by_order_id")
+    def _claim_trade(self, trade: dict) -> dict:
+        t = {
+            **trade,
+            "oco_state": "OCO_NOT_ATTEMPTED",
+            "tp_order_id": "",
+            "sl_order_id": "",
+            "b_order_list_id": "",
+        }
+        with patch(
+            "core.clients.tokocrypto_order_executor.claim_oco_submission",
+            return_value=True,
+        ), patch(
+            "core.clients.tokocrypto_order_executor.claim_tokocrypto_oco_submission",
+            side_effect=lambda oid, claim_token, **_kw: {
+                "status": "CLAIMED",
+                "entry_order_id": oid,
+                "claim_token": claim_token,
+            },
+        ):
+            ok, claimed, _ = self.executor.acquire_oco_claim(t)
+            assert ok and claimed is not None
+            return claimed
+
+    @patch(
+        "core.clients.tokocrypto_order_executor.finalize_tokocrypto_oco_claim",
+        side_effect=lambda oid, tok, st, **kw: {
+            "status": "FINALIZED",
+            "entry_order_id": oid,
+            "oco_state": st,
+            "claim_token": tok,
+        },
+    )
+    @patch(
+        "core.clients.tokocrypto_order_executor.verify_tokocrypto_oco_claim",
+        side_effect=lambda oid, tok: {
+            "status": "CONFIRMED",
+            "entry_order_id": oid,
+            "claim_token": tok,
+            "oco_state": "OCO_SUBMISSION_PENDING",
+        },
+    )
     @patch("core.clients.tokocrypto_order_executor._send_toko_telegram")
-    def test_26_place_oco_identifies_standard_response(self, mock_tg, mock_update):
+    def test_26_place_oco_identifies_standard_response(self, mock_tg, _mock_ver, mock_finalize):
         """26. place_oco identifies standard [TP, SL] response."""
         self.mock_client._signed_post.return_value = {
             "code": 0, "msg": "success",
@@ -440,16 +491,33 @@ class TestTokocryptoOCOLegContract(unittest.TestCase):
                 ],
             },
         }
-        resp = self.executor.place_oco(self.base_trade)
+        resp = self.executor.place_oco(self._claim_trade(self.base_trade))
         self.assertIsNotNone(resp)
-        _, payload = mock_update.call_args[0]
-        self.assertEqual(payload["tp_order_id"], "TP_A")
-        self.assertEqual(payload["sl_order_id"], "SL_B")
-        self.assertEqual(payload["oco_state"], "EXECUTING")
+        call_args = mock_finalize.call_args
+        self.assertEqual(call_args.kwargs["tp_order_id"], "TP_A")
+        self.assertEqual(call_args.kwargs["sl_order_id"], "SL_B")
+        self.assertEqual(call_args.args[2], "EXECUTING")
 
-    @patch("core.clients.tokocrypto_order_executor.update_tokocrypto_by_order_id")
+    @patch(
+        "core.clients.tokocrypto_order_executor.finalize_tokocrypto_oco_claim",
+        side_effect=lambda oid, tok, st, **kw: {
+            "status": "FINALIZED",
+            "entry_order_id": oid,
+            "oco_state": st,
+            "claim_token": tok,
+        },
+    )
+    @patch(
+        "core.clients.tokocrypto_order_executor.verify_tokocrypto_oco_claim",
+        side_effect=lambda oid, tok: {
+            "status": "CONFIRMED",
+            "entry_order_id": oid,
+            "claim_token": tok,
+            "oco_state": "OCO_SUBMISSION_PENDING",
+        },
+    )
     @patch("core.clients.tokocrypto_order_executor._send_toko_telegram")
-    def test_27_place_oco_identifies_reversed_response(self, mock_tg, mock_update):
+    def test_27_place_oco_identifies_reversed_response(self, mock_tg, _mock_ver, mock_finalize):
         """27. place_oco identifies reversed [SL, TP] response without inverting roles."""
         self.mock_client._signed_post.return_value = {
             "code": 0, "msg": "success",
@@ -461,16 +529,33 @@ class TestTokocryptoOCOLegContract(unittest.TestCase):
                 ],
             },
         }
-        resp = self.executor.place_oco(self.base_trade)
+        resp = self.executor.place_oco(self._claim_trade(self.base_trade))
         self.assertIsNotNone(resp)
-        _, payload = mock_update.call_args[0]
-        self.assertEqual(payload["tp_order_id"], "TP_A")
-        self.assertEqual(payload["sl_order_id"], "SL_B")
-        self.assertEqual(payload["oco_state"], "EXECUTING")
+        call_args = mock_finalize.call_args
+        self.assertEqual(call_args.kwargs["tp_order_id"], "TP_A")
+        self.assertEqual(call_args.kwargs["sl_order_id"], "SL_B")
+        self.assertEqual(call_args.args[2], "EXECUTING")
 
-    @patch("core.clients.tokocrypto_order_executor.update_tokocrypto_by_order_id")
+    @patch(
+        "core.clients.tokocrypto_order_executor.finalize_tokocrypto_oco_claim",
+        side_effect=lambda oid, tok, st, **kw: {
+            "status": "FINALIZED",
+            "entry_order_id": oid,
+            "oco_state": st,
+            "claim_token": tok,
+        },
+    )
+    @patch(
+        "core.clients.tokocrypto_order_executor.verify_tokocrypto_oco_claim",
+        side_effect=lambda oid, tok: {
+            "status": "CONFIRMED",
+            "entry_order_id": oid,
+            "claim_token": tok,
+            "oco_state": "OCO_SUBMISSION_PENDING",
+        },
+    )
     @patch("core.clients.tokocrypto_order_executor._send_toko_telegram")
-    def test_28_place_oco_bare_ids_resolved_via_order_detail(self, mock_tg, mock_update):
+    def test_28_place_oco_bare_ids_resolved_via_order_detail(self, mock_tg, _mock_ver, mock_finalize):
         """28. place_oco bare orderIds resolved by querying order details."""
         self.mock_client._signed_post.return_value = {
             "code": 0, "msg": "success",
@@ -486,12 +571,12 @@ class TestTokocryptoOCOLegContract(unittest.TestCase):
             return {"orderId": "BARE_2", "type": 1, "stopPrice": "0"}        # TP
 
         self.mock_client.get_order_detail.side_effect = _detail
-        resp = self.executor.place_oco(self.base_trade)
+        resp = self.executor.place_oco(self._claim_trade(self.base_trade))
         self.assertIsNotNone(resp)
-        _, payload = mock_update.call_args[0]
-        self.assertEqual(payload["tp_order_id"], "BARE_2")
-        self.assertEqual(payload["sl_order_id"], "BARE_1")
-        self.assertEqual(payload["oco_state"], "EXECUTING")
+        call_args = mock_finalize.call_args
+        self.assertEqual(call_args.kwargs["tp_order_id"], "BARE_2")
+        self.assertEqual(call_args.kwargs["sl_order_id"], "BARE_1")
+        self.assertEqual(call_args.args[2], "EXECUTING")
 
     # =========================================================================
     # Group G: Unit Tests for Helper Parsers

@@ -24,7 +24,10 @@ def _trade(**changes):
         "sl_order_id": "sl-001",
         "entry_price": 100.0,
         "entry_fill_price": 100.0,
+        "entry_fill_time": 1700000000000,
         "entry_qty": 10.0,
+        "verified_net_qty": "10.0",
+        "reconciliation_status": "PROVEN_NON_BASE",
         "tp_price": 110.0,
         "sl_price": 90.0,
     }
@@ -44,6 +47,15 @@ class TestTokocryptoStaleStateRecovery(unittest.TestCase):
     def setUp(self):
         self.client = MagicMock(spec=TokocryptoClient)
         self.client.get_ticker.return_value = None
+        self.client.get_open_orders.return_value = []
+        self.client.get_order_history.return_value = []
+        self.client.get_order_trades.return_value = []
+        self.client.get_symbols.return_value = [
+            {"symbol": "LIFECYCLE_TEST_IDR", "base_asset": "LIFECYCLE_TEST", "quote_asset": "IDR"},
+            {"symbol": "BTC_IDR", "base_asset": "BTC", "quote_asset": "IDR"},
+            {"symbol": "ETH_IDR", "base_asset": "ETH", "quote_asset": "IDR"},
+            {"symbol": "POL_IDR", "base_asset": "POL", "quote_asset": "IDR"},
+        ]
         self.executor = TokocryptoOrderExecutor(self.client, dry_run=False)
         self.monitor = TokocryptoPositionMonitor(self.client, self.executor)
 
@@ -93,10 +105,20 @@ class TestTokocryptoStaleStateRecovery(unittest.TestCase):
             )
         )
 
+    @patch(
+        "core.executors.tokocrypto_position_monitor.backfill_tokocrypto_discovered_oco",
+        side_effect=lambda oid, tp, sl, **_kw: {
+            "status": "BACKFILLED",
+            "entry_order_id": oid,
+            "tp_order_id": tp,
+            "sl_order_id": sl,
+            "oco_state": "EXECUTING",
+        },
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
     def test_missing_db_ids_reconstructs_only_unique_exchange_pair(
-        self, update, _telegram
+        self, update, _telegram, mock_backfill
     ):
         self.client.get_open_orders.return_value = [
             {
@@ -126,12 +148,9 @@ class TestTokocryptoStaleStateRecovery(unittest.TestCase):
         with patch.object(self.executor, "place_oco") as place:
             self.monitor._check_one(trade, verbose=False)
         place.assert_not_called()
-        self.assertTrue(
-            any(
-                call.args[1].get("tp_order_id") == "tp-001"
-                for call in update.call_args_list
-            )
-        )
+        mock_backfill.assert_called_once()
+        self.assertEqual(mock_backfill.call_args.args[1], "tp-001")
+        self.assertEqual(mock_backfill.call_args.args[2], "sl-001")
         self.assertTrue(
             any(
                 call.args[1].get("oco_state") == "EXECUTING"
@@ -161,8 +180,11 @@ class TestTokocryptoStaleStateRecovery(unittest.TestCase):
         )
 
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
-    def test_restart_with_pending_marker_does_not_retry_oco(self, update, _telegram):
+    @patch(
+        "core.executors.tokocrypto_position_monitor.transition_tokocrypto_to_reconciliation_required",
+        return_value={"status": "UPDATED", "oco_state": "RECONCILIATION_REQUIRED"},
+    )
+    def test_restart_with_pending_marker_does_not_retry_oco(self, mock_escalate, _telegram):
         self.client.get_open_orders.return_value = []
         trade = _trade(
             oco_state="OCO_SUBMISSION_PENDING",
@@ -173,12 +195,9 @@ class TestTokocryptoStaleStateRecovery(unittest.TestCase):
         with patch.object(self.executor, "place_oco") as place:
             self.monitor._check_one(trade, verbose=False)
         place.assert_not_called()
-        self.assertTrue(
-            any(
-                call.args[1].get("oco_state") == "RECONCILIATION_REQUIRED"
-                for call in update.call_args_list
-            )
-        )
+        mock_escalate.assert_called_once()
+        self.assertEqual(mock_escalate.call_args.kwargs.get("expected_oco_state"), "OCO_SUBMISSION_PENDING")
+        self.assertTrue(mock_escalate.call_args.kwargs.get("allow_tokenless_pending"))
 
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
@@ -191,9 +210,13 @@ class TestTokocryptoStaleStateRecovery(unittest.TestCase):
         place.assert_not_called()
         self.assertTrue(update.called)
 
+    @patch("core.executors.tokocrypto_position_monitor.finalize_tokocrypto_oco_claim",
+           side_effect=lambda oid, tok, st, **kw: {"status": "FINALIZED", "entry_order_id": oid, "oco_state": st, "claim_token": tok})
+    @patch("core.executors.tokocrypto_position_monitor.claim_tokocrypto_oco_submission",
+           side_effect=lambda oid, claim_token, **kw: {"status": "CLAIMED", "entry_order_id": oid, "claim_token": claim_token})
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
-    def test_oco_post_timeout_is_not_retried(self, update, _telegram):
+    def test_oco_post_timeout_is_not_retried(self, update, _telegram, _mock_claim, mock_finalize):
         self.client.get_open_orders.return_value = []
         trade = _trade(
             oco_state="OCO_NOT_ATTEMPTED",
@@ -228,8 +251,8 @@ class TestTokocryptoStaleStateRecovery(unittest.TestCase):
         place.assert_called_once()
         self.assertTrue(
             any(
-                call.args[1].get("oco_state") == "RECONCILIATION_REQUIRED"
-                for call in update.call_args_list
+                call.args[2] == "RECONCILIATION_REQUIRED"
+                for call in mock_finalize.call_args_list
             )
         )
 

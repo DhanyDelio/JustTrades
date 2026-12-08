@@ -1,26 +1,7 @@
-# Core trading
-pandas
-numpy
-scikit-learn
-python-binance
-python-dotenv
-requests
+# Core bot runtime dependencies (shared with Docker VM container)
+-r requirements-bot.txt
 
-# Chart analysis
-mplfinance
-matplotlib
-
-# Dashboard
-streamlit
-plotly
-streamlit-autorefresh
-
-# Cloud persistence
-supabase
-
-# Listener (optional, kept for --test-notify)
-websocket-client
-
-# Added for safety
-joblib
-pytz
+# Local monitoring dashboard (not installed in OCI VM bot container)
+streamlit>=1.30,<2
+plotly>=5.18,<7
+streamlit-autorefresh>=1.0,<2

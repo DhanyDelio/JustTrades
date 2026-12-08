@@ -31,6 +31,13 @@ from core.utils.tokocrypto_dust import (
     ACTIVE_POSITION_RESIDUAL,
     ACTIVE_POSITION_WARNING,
     DUST_CANDIDATE,
+    ELIGIBLE_DUST,
+    LOCKED_BALANCE,
+    LOCKED_BALANCE_WARNING,
+    PENDING_ENTRY,
+    PENDING_ENTRY_WARNING,
+    RECONCILIATION_REQUIRED,
+    RECONCILIATION_WARNING,
     UNVERIFIED,
     DustItem,
     DustSummary,
@@ -462,6 +469,259 @@ class TestTokocryptoDustIndicator(unittest.TestCase):
         )
         self.assertTrue(sent_large)
         self.assertEqual(mock_sender.call_count, 2)
+
+    # -----------------------------------------------------------------------
+    # 12. Regression Scenarios A - H (Comprehensive Taxonomy & Edge Cases)
+    # -----------------------------------------------------------------------
+    def test_scenario_a_old_sl_hit_with_filled_entry_is_eligible_dust(self):
+        """Scenario A: Historical trade with exit_status=SL_HIT and entry_status=FILLED is DUST_CANDIDATE."""
+        balances = [
+            ExchangeBalance(asset="DOGE", free=0.946232, locked=0.0),
+            ExchangeBalance(asset="ADA", free=0.0897352, locked=0.0),
+        ]
+        open_trades = [
+            {"id": 1, "symbol": "DOGE_IDR", "entry_status": "FILLED", "exit_status": "SL_HIT", "oco_state": "SL_HIT"},
+            {"id": 13, "symbol": "DOGE_IDR", "entry_status": "FILLED", "exit_status": "SL_HIT", "oco_state": "SL_HIT"},
+            {"id": 18, "symbol": "ADA_IDR", "entry_status": "FILLED", "exit_status": "SL_HIT", "oco_state": "SL_HIT"},
+        ]
+        exchange_orders = []
+
+        summary = classify_and_aggregate_dust(
+            balances=balances,
+            client=self.mock_client,
+            open_trades=open_trades,
+            exchange_open_orders=exchange_orders,
+            threshold_idr=20_000.0,
+            price_lookup={"DOGE": 1467.0, "ADA": 4115.0},
+        )
+
+        self.assertEqual(summary.eligible_count, 2)
+        self.assertEqual(summary.active_residual_count, 0)
+        self.assertEqual(summary.pending_entry_count, 0)
+        self.assertAlmostEqual(summary.total_eligible_dust_idr, (0.946232 * 1467.0) + (0.0897352 * 4115.0), places=1)
+
+        doge_item = next(i for i in summary.items if i.asset == "DOGE")
+        self.assertEqual(doge_item.classification, DUST_CANDIDATE)
+        self.assertIsNone(doge_item.warning)
+
+        ada_item = next(i for i in summary.items if i.asset == "ADA")
+        self.assertEqual(ada_item.classification, DUST_CANDIDATE)
+
+    def test_scenario_b_old_tp_hit_with_filled_entry_is_eligible_dust(self):
+        """Scenario B: Historical trade with exit_status=TP_HIT and entry_status=FILLED is DUST_CANDIDATE."""
+        balances = [
+            ExchangeBalance(asset="DOGS", free=0.17, locked=0.0),
+        ]
+        open_trades = [
+            {"id": 17, "symbol": "DOGS_IDR", "entry_status": "FILLED", "exit_status": "TP_HIT", "oco_state": "TP_HIT"},
+        ]
+        exchange_orders = []
+
+        summary = classify_and_aggregate_dust(
+            balances=balances,
+            client=self.mock_client,
+            open_trades=open_trades,
+            exchange_open_orders=exchange_orders,
+            threshold_idr=20_000.0,
+            price_lookup={"DOGS": 0.72},
+        )
+
+        self.assertEqual(summary.eligible_count, 1)
+        self.assertEqual(summary.active_residual_count, 0)
+        dogs_item = summary.items[0]
+        self.assertEqual(dogs_item.classification, DUST_CANDIDATE)
+        self.assertIsNone(dogs_item.warning)
+
+    def test_scenario_c_open_position_with_active_oco_is_protected(self):
+        """Scenario C: Active trade with exit_status=OPEN, entry_status=FILLED, and active OCO is ACTIVE_POSITION_RESIDUAL."""
+        balances = [
+            ExchangeBalance(asset="SOL", free=0.0005, locked=0.019),
+        ]
+        open_trades = [
+            {"id": 5, "symbol": "SOL_IDR", "entry_status": "FILLED", "exit_status": "OPEN", "oco_state": "EXECUTING"},
+        ]
+        exchange_orders = [
+            {"orderId": "5001", "symbol": "SOL_IDR", "side": "SELL", "status": "0"},
+            {"orderId": "5002", "symbol": "SOL_IDR", "side": "SELL", "status": "0"},
+        ]
+
+        summary = classify_and_aggregate_dust(
+            balances=balances,
+            client=self.mock_client,
+            open_trades=open_trades,
+            exchange_open_orders=exchange_orders,
+            threshold_idr=20_000.0,
+            price_lookup={"SOL": 2_000_000.0},
+        )
+
+        self.assertEqual(summary.eligible_count, 0)
+        self.assertEqual(summary.active_residual_count, 1)
+        self.assertEqual(summary.total_eligible_dust_idr, 0.0)
+
+        sol_item = summary.items[0]
+        self.assertEqual(sol_item.classification, ACTIVE_POSITION_RESIDUAL)
+        self.assertEqual(sol_item.warning, ACTIVE_POSITION_WARNING)
+
+    def test_scenario_d_buy_new_locks_idr_crypto_residual_is_pending_entry(self):
+        """Scenario D: BUY order with status=NEW locks IDR, wallet crypto residual is PENDING_ENTRY."""
+        balances = [
+            ExchangeBalance(asset="ETH", free=0.00009902, locked=0.0),
+            ExchangeBalance(asset="XRP", free=0.096334, locked=0.0),
+        ]
+        open_trades = [
+            {"id": 20, "symbol": "ETH_IDR", "entry_status": "NEW", "exit_status": "OPEN", "oco_state": ""},
+            {"id": 22, "symbol": "XRP_IDR", "entry_status": "NEW", "exit_status": "OPEN", "oco_state": ""},
+        ]
+        exchange_orders = [
+            {"orderId": "20001", "symbol": "ETH_IDR", "side": 0, "status": "NEW"},
+            {"orderId": "22001", "symbol": "XRP_IDR", "side": "BUY", "status": "NEW"},
+        ]
+
+        summary = classify_and_aggregate_dust(
+            balances=balances,
+            client=self.mock_client,
+            open_trades=open_trades,
+            exchange_open_orders=exchange_orders,
+            threshold_idr=20_000.0,
+            price_lookup={"ETH": 44_367_114.0, "XRP": 24_017.0},
+        )
+
+        self.assertEqual(summary.eligible_count, 0)
+        self.assertEqual(summary.pending_entry_count, 2)
+        self.assertEqual(summary.active_residual_count, 0)
+        self.assertEqual(summary.total_eligible_dust_idr, 0.0)
+
+        eth_item = next(i for i in summary.items if i.asset == "ETH")
+        self.assertEqual(eth_item.classification, PENDING_ENTRY)
+        self.assertEqual(eth_item.warning, PENDING_ENTRY_WARNING)
+        self.assertIn("residu trade lalu", eth_item.reason)
+
+        xrp_item = next(i for i in summary.items if i.asset == "XRP")
+        self.assertEqual(xrp_item.classification, PENDING_ENTRY)
+
+    def test_scenario_e_locked_asset_balance_is_locked_balance(self):
+        """Scenario E: Asset with locked > 0 and no active DB trade is classified as LOCKED_BALANCE."""
+        balances = [
+            ExchangeBalance(asset="POL", free=0.0, locked=20.5),
+        ]
+        open_trades = []
+        exchange_orders = []
+
+        summary = classify_and_aggregate_dust(
+            balances=balances,
+            client=self.mock_client,
+            open_trades=open_trades,
+            exchange_open_orders=exchange_orders,
+            threshold_idr=50_000.0,
+            price_lookup={"POL": 2000.0},
+        )
+
+        self.assertEqual(summary.eligible_count, 0)
+        self.assertEqual(summary.locked_balance_count, 1)
+        self.assertEqual(summary.total_eligible_dust_idr, 0.0)
+
+        pol_item = summary.items[0]
+        self.assertEqual(pol_item.classification, LOCKED_BALANCE)
+        self.assertEqual(pol_item.warning, LOCKED_BALANCE_WARNING)
+        self.assertIn("terkunci di bursa", pol_item.reason)
+
+    def test_scenario_f_reconciliation_required_fails_closed(self):
+        """Scenario F: Trade with oco_state=RECONCILIATION_REQUIRED or has_anomaly=True is RECONCILIATION_REQUIRED."""
+        balances = [
+            ExchangeBalance(asset="GRAM", free=1.29, locked=0.0),
+        ]
+        open_trades = [
+            {"id": 10, "symbol": "GRAM_IDR", "entry_status": "FILLED", "exit_status": "OPEN", "oco_state": "RECONCILIATION_REQUIRED", "has_anomaly": True},
+        ]
+        exchange_orders = []
+
+        summary = classify_and_aggregate_dust(
+            balances=balances,
+            client=self.mock_client,
+            open_trades=open_trades,
+            exchange_open_orders=exchange_orders,
+            threshold_idr=20_000.0,
+            price_lookup={"GRAM": 10_000.0},
+        )
+
+        self.assertEqual(summary.eligible_count, 0)
+        self.assertEqual(summary.reconciliation_count, 1)
+        self.assertEqual(summary.total_eligible_dust_idr, 0.0)
+
+        gram_item = summary.items[0]
+        self.assertEqual(gram_item.classification, RECONCILIATION_REQUIRED)
+        self.assertEqual(gram_item.warning, RECONCILIATION_WARNING)
+
+    def test_scenario_g_api_or_price_failure_produces_unverified(self):
+        """Scenario G: API failure (exchange_open_orders=None) or missing price produces UNVERIFIED without crash."""
+        # G.1: Exchange open orders API failure
+        balances = [
+            ExchangeBalance(asset="DOGE", free=0.94, locked=0.0),
+        ]
+        summary_api_fail = classify_and_aggregate_dust(
+            balances=balances,
+            client=self.mock_client,
+            open_trades=[],
+            exchange_open_orders=None,  # API failed!
+            price_lookup={"DOGE": 1500.0},
+        )
+        self.assertEqual(summary_api_fail.eligible_count, 0)
+        self.assertEqual(summary_api_fail.unverified_count, 1)
+        self.assertEqual(summary_api_fail.total_eligible_dust_idr, 0.0)
+        self.assertEqual(summary_api_fail.items[0].classification, UNVERIFIED)
+        self.assertIn("Verifikasi exchange order gagal", summary_api_fail.items[0].reason)
+
+        # G.2: Missing ticker price
+        summary_no_price = classify_and_aggregate_dust(
+            balances=balances,
+            client=self.mock_client,
+            open_trades=[],
+            exchange_open_orders=[],
+            price_lookup={"DOGE": 0.0},  # invalid/zero price
+        )
+        self.assertEqual(summary_no_price.eligible_count, 0)
+        self.assertEqual(summary_no_price.unverified_count, 1)
+        self.assertIsNone(summary_no_price.items[0].estimated_value_idr)
+        self.assertIn("tidak tersedia atau tidak valid", summary_no_price.items[0].reason)
+
+    def test_scenario_h_multiple_historical_trades_different_statuses(self):
+        """Scenario H: Symbols with multiple historical trades and active/pending trades resolve correctly."""
+        balances = [
+            ExchangeBalance(asset="DOGE", free=0.946, locked=0.0),
+            ExchangeBalance(asset="ETH", free=0.000099, locked=0.0),
+        ]
+        # DOGE has 3 closed trades (all SL_HIT) -> should be DUST_CANDIDATE
+        # ETH has 2 closed trades (SL_HIT) and 1 current trade (NEW) -> should be PENDING_ENTRY
+        open_trades = [
+            {"id": 1, "symbol": "DOGE_IDR", "entry_status": "FILLED", "exit_status": "SL_HIT", "oco_state": "SL_HIT"},
+            {"id": 13, "symbol": "DOGE_IDR", "entry_status": "FILLED", "exit_status": "SL_HIT", "oco_state": "SL_HIT"},
+            {"id": 15, "symbol": "DOGE_IDR", "entry_status": "FILLED", "exit_status": "SL_HIT", "oco_state": "SL_HIT"},
+            {"id": 2, "symbol": "ETH_IDR", "entry_status": "FILLED", "exit_status": "SL_HIT", "oco_state": "SL_HIT"},
+            {"id": 16, "symbol": "ETH_IDR", "entry_status": "FILLED", "exit_status": "SL_HIT", "oco_state": "SL_HIT"},
+            {"id": 20, "symbol": "ETH_IDR", "entry_status": "NEW", "exit_status": "OPEN", "oco_state": ""},
+        ]
+        exchange_orders = [
+            {"orderId": "20001", "symbol": "ETH_IDR", "side": "BUY", "status": "NEW"},
+        ]
+
+        summary = classify_and_aggregate_dust(
+            balances=balances,
+            client=self.mock_client,
+            open_trades=open_trades,
+            exchange_open_orders=exchange_orders,
+            threshold_idr=20_000.0,
+            price_lookup={"DOGE": 1467.0, "ETH": 44_367_114.0},
+        )
+
+        self.assertEqual(summary.eligible_count, 1)
+        self.assertEqual(summary.pending_entry_count, 1)
+        self.assertEqual(summary.active_residual_count, 0)
+
+        doge_item = next(i for i in summary.items if i.asset == "DOGE")
+        self.assertEqual(doge_item.classification, DUST_CANDIDATE)
+
+        eth_item = next(i for i in summary.items if i.asset == "ETH")
+        self.assertEqual(eth_item.classification, PENDING_ENTRY)
 
 
 if __name__ == "__main__":

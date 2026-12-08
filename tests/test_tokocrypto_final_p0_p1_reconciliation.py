@@ -56,6 +56,24 @@ class TestTokocryptoFinalP0P1Reconciliation(unittest.TestCase):
         self.mock_client.round_step = lambda val, step: round(val, 6)
         self.mock_client.round_tick = lambda val, tick: round(val, 2)
         self.mock_client.authenticated = True
+        self.mock_client.get_open_orders.return_value = []
+        self.mock_client.get_order_history.return_value = []
+        self.mock_client.get_order_trades.return_value = []
+        self.mock_client.get_symbols.return_value = [
+            {"symbol": s}
+            for s in (
+                "BTC_IDR",
+                "ETH_IDR",
+                "BNB_IDR",
+                "SOL_IDR",
+                "POL_IDR",
+                "GRAM_IDR",
+                "SUI_IDR",
+                "VIRTUAL_IDR",
+                "RENDER_IDR",
+                "DOGE_IDR",
+            )
+        ]
         self.executor = TokocryptoOrderExecutor(
             self.mock_client,
             supervised=False,
@@ -204,10 +222,24 @@ class TestTokocryptoFinalP0P1Reconciliation(unittest.TestCase):
     # -------------------------------------------------------------------------
     # 4. Partial fill followed by cancellation
     # -------------------------------------------------------------------------
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch(
+        "core.executors.tokocrypto_position_monitor.transition_tokocrypto_phase_a_entry",
+        side_effect=lambda oid, **kw: {
+            "status": "UPDATED",
+            "entry_order_id": oid,
+            "current_entry_status": kw.get("target_entry_status"),
+            "current_exit_status": kw.get("target_exit_status", "OPEN"),
+            "current_oco_state": kw.get("target_oco_state"),
+        },
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
-    def test_04_partial_fill_then_cancellation(self, mock_tg, mock_update):
+    def test_04_partial_fill_then_cancellation(self, mock_tg, mock_phase_a_rpc):
         """Entry cancelled with executedQty > 0 must NOT release slot or close trade."""
+        sym_mock = MagicMock()
+        sym_mock.base_asset = "ETH"
+        sym_mock.step_size = 0.0001
+        self.mock_client.get_symbol.return_value = sym_mock
+
         trade = {
             "symbol": "ETH_IDR",
             "entry_order_id": "917888777",
@@ -225,24 +257,36 @@ class TestTokocryptoFinalP0P1Reconciliation(unittest.TestCase):
         }
         self.mock_client.get_order_detail.return_value = raw_detail
 
-        with patch.object(self.executor, "place_oco"):
+        with patch.object(self.executor, "place_oco") as mock_oco:
             self.monitor._check_one(trade, verbose=True)
+            mock_oco.assert_not_called()
 
-        self.assertGreaterEqual(mock_update.call_count, 1)
-        call_oid, payload = mock_update.call_args_list[0].args
+        self.assertGreaterEqual(mock_phase_a_rpc.call_count, 1)
+        call_oid = mock_phase_a_rpc.call_args_list[0].args[0]
+        rpc_kw = mock_phase_a_rpc.call_args_list[0].kwargs
         self.assertEqual(call_oid, "917888777")
-        self.assertEqual(payload["entry_status"], "FILLED")
-        self.assertEqual(payload["entry_qty"], 0.005)
-        # CRUCIAL: exit_status must NOT be set to CANCELED!
-        self.assertNotIn("exit_status", payload)
+        self.assertEqual(rpc_kw["target_entry_status"], "RECONCILIATION_REQUIRED")
+        self.assertEqual(rpc_kw["target_oco_state"], "RECONCILIATION_REQUIRED")
+        self.assertEqual(str(rpc_kw["executed_qty"]), "0.005")
+        # CRUCIAL: exit_status must remain OPEN (NEVER CANCELED)!
+        self.assertEqual(rpc_kw["target_exit_status"], "OPEN")
 
     # -------------------------------------------------------------------------
     # 5. Canceled zero-fill releases slot and unblocks symbol
     # -------------------------------------------------------------------------
-    @patch("core.executors.tokocrypto_position_monitor.update_tokocrypto_by_order_id")
+    @patch(
+        "core.executors.tokocrypto_position_monitor.transition_tokocrypto_phase_a_entry",
+        side_effect=lambda oid, **kw: {
+            "status": "UPDATED",
+            "entry_order_id": oid,
+            "current_entry_status": kw.get("target_entry_status"),
+            "current_exit_status": kw.get("target_exit_status"),
+            "current_oco_state": kw.get("target_oco_state"),
+        },
+    )
     @patch("core.executors.tokocrypto_position_monitor._send_toko_telegram")
     def test_05_canceled_zero_fill_releases_slot_and_unblocks_symbol(
-        self, mock_tg, mock_update
+        self, mock_tg, mock_phase_a_rpc
     ):
         """Entry cancelled with 0 fill releases slot in DB and allows future entry for symbol."""
         trade = {
@@ -263,11 +307,12 @@ class TestTokocryptoFinalP0P1Reconciliation(unittest.TestCase):
 
         self.monitor._check_one(trade, verbose=True)
 
-        self.assertGreaterEqual(mock_update.call_count, 1)
-        call_oid, payload = mock_update.call_args_list[0].args
-        self.assertEqual(payload["entry_status"], "CANCELED")
-        self.assertEqual(payload["exit_status"], "CANCELED")
-        self.assertEqual(payload["exit_reason"], "ENTRY_CANCELED")
+        self.assertGreaterEqual(mock_phase_a_rpc.call_count, 1)
+        rpc_kw = mock_phase_a_rpc.call_args_list[0].kwargs
+        self.assertEqual(rpc_kw["target_entry_status"], "CANCELED")
+        self.assertEqual(rpc_kw["target_exit_status"], "CANCELED")
+        self.assertEqual(rpc_kw["exit_reason"], "ENTRY_CANCELED")
+        self.assertTrue(rpc_kw["exchange_verified_zero_fill"])
 
         # Verify slots: canceled row does not count as open position
         open_trades = [{"symbol": "SOL_IDR", "exit_status": "OPEN"}]
@@ -322,8 +367,25 @@ class TestTokocryptoFinalP0P1Reconciliation(unittest.TestCase):
     # -------------------------------------------------------------------------
     # 8. BUY fee deduction leaves smaller base asset -> OCO sizes down
     # -------------------------------------------------------------------------
+    @patch(
+        "core.clients.tokocrypto_order_executor.verify_tokocrypto_oco_claim",
+        side_effect=lambda oid, tok: {
+            "status": "CONFIRMED",
+            "entry_order_id": oid,
+            "claim_token": tok,
+            "oco_state": "OCO_SUBMISSION_PENDING",
+        },
+    )
+    @patch(
+        "core.clients.tokocrypto_order_executor.claim_tokocrypto_oco_submission",
+        side_effect=lambda oid, claim_token, **_kw: {
+            "status": "CLAIMED",
+            "entry_order_id": oid,
+            "claim_token": claim_token,
+        },
+    )
     @patch("core.clients.tokocrypto_order_executor._confirm", return_value=True)
-    def test_08_buy_fee_deduction_adjusts_oco_quantity(self, mock_conf):
+    def test_08_buy_fee_deduction_adjusts_oco_quantity(self, mock_conf, _mock_claim, _mock_verify):
         """If BUY fee reduced 0.002 BNB to 0.00199756 BNB, place_oco uses available balance."""
         sym_info = MagicMock()
         sym_info.tick_size = 1.0
@@ -340,15 +402,23 @@ class TestTokocryptoFinalP0P1Reconciliation(unittest.TestCase):
         trade = {
             "symbol": "BNB_IDR",
             "entry_order_id": "917603053",
+            "entry_status": "FILLED",
+            "exit_status": "OPEN",
+            "oco_state": "OCO_NOT_ATTEMPTED",
             "entry_price": 13000000.0,
+            "entry_fill_time": 1700000000000,
             "tp_price": 13650000.0,
             "sl_price": 12675000.0,
             "entry_qty": 0.002,  # Requested entry qty before fee
+            "verified_net_qty": "0.002",
+            "reconciliation_status": "PROVEN_NON_BASE",
         }
 
-        # Enable dry_run to observe formatted payload
+        # Obtain valid atomic claim then execute dry_run OCO
+        ok, claimed_trade, _ = self.executor.acquire_oco_claim(trade)
+        self.assertTrue(ok)
         self.executor.dry_run = True
-        resp = self.executor.place_oco(trade)
+        resp = self.executor.place_oco(claimed_trade)
         self.assertIsNotNone(resp)
         self.assertEqual(resp["bOrderListId"], "DRY_OCO")
 

@@ -4,12 +4,16 @@ name: Deploy to Oracle VM
 on:
   push:
     branches: [main]
-  workflow_dispatch:        # manual trigger for safe first-run testing
+  workflow_dispatch:        # manual trigger for controlled first-run deployment
     inputs:
       force_window:
         description: "Skip safe-window check (use 'yes' to force deploy any time)"
         required: false
         default: "no"
+      expected_commit_sha:
+        description: "Optional full 40-char commit SHA expected after git fetch/reset"
+        required: false
+        default: ""
 
 # Prevent two deploys running in parallel — second push waits, does not cancel.
 # Cancelling mid-deploy would leave the container in an unknown state.
@@ -19,7 +23,7 @@ concurrency:
 
 jobs:
   deploy:
-    name: Deploy → Oracle VM
+    name: Deploy → Oracle VM (Trading Disabled)
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -28,7 +32,7 @@ jobs:
       # Bot cycle runs at the top of every hour (WIB).
       # Avoid deploying in the :50–:10 window (20 min straddling the cycle)
       # to ensure the bot is not mid-cycle when the container restarts.
-      # Window is in WIB (UTC+7).  Logic: allow deploy only if minute ∈ [10, 50).
+      # Window is in WIB (UTC+7). Logic: allow deploy only if minute ∈ [10, 50).
       - name: Safe-window check (WIB :10–:50 only)
         id: window_check
         run: |
@@ -39,9 +43,8 @@ jobs:
             exit 0
           fi
 
-          # Current minute in WIB (UTC+7 = UTC+420 minutes)
           MINUTE=$(TZ="Asia/Jakarta" date +%M)
-          MINUTE=${MINUTE#0}   # strip leading zero so bash treats it as decimal
+          MINUTE=${MINUTE#0}
           echo "Current WIB minute: $MINUTE"
 
           if [ "$MINUTE" -ge 10 ] && [ "$MINUTE" -lt 50 ]; then
@@ -60,7 +63,7 @@ jobs:
           echo "Skipping deploy — outside safe window. This is not a failure."
           exit 0
 
-      # ── 2. SSH deploy ────────────────────────────────────────────────────
+      # ── 2. SSH deploy (Trading-Disabled Fail-Closed) ─────────────────────
       - name: Set up SSH key
         if: steps.window_check.outputs.safe == 'true'
         run: |
@@ -69,80 +72,128 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H "${{ secrets.VM_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
 
-      - name: Deploy via SSH
+      - name: Deploy via SSH (Trading Disabled)
         if: steps.window_check.outputs.safe == 'true'
         id: deploy
         env:
           VM_HOST: ${{ secrets.VM_HOST }}
           VM_USER: ${{ secrets.VM_USER }}
+          EXPECTED_SHA: ${{ github.event.inputs.expected_commit_sha }}
           TOKOCRYPTO_API_KEY:    ${{ secrets.TOKOCRYPTO_API_KEY }}
           TOKOCRYPTO_API_SECRET: ${{ secrets.TOKOCRYPTO_API_SECRET }}
         run: |
-          # ── Step A: Generate toko_inject.env on the runner ───────────────
-          # This file contains the Tokocrypto secrets as plain key=value.
-          # It is never committed — only exists on the runner and VM transiently.
-          cat > /tmp/toko_inject.env << EOF
+          # ── Step A: Generate trading-disabled env update file on runner ──
+          # Hard gate: NEVER auto-enable ENABLE_TOKO, ENABLE_SPOT, ENABLE_FUTURES,
+          # or force an automated TOKO_TRADING_PHASE during deployment.
+          cat > /tmp/deploy_gate_inject.env << EOF
           TOKOCRYPTO_API_KEY=${TOKOCRYPTO_API_KEY}
           TOKOCRYPTO_API_SECRET=${TOKOCRYPTO_API_SECRET}
-          ENABLE_TOKO=1
-          TOKO_MAX_POSITIONS=5
-          TOKO_BUDGET_IDR=196000
-          TOKO_TRADING_PHASE=PHASE_3
+          APP_ENV=production
+          ENABLE_SPOT=0
+          ENABLE_FUTURES=0
+          ENABLE_TOKO=0
+          TOKO_PRODUCTION_ACTIVATION_UNLOCKED=0
           EOF
 
           # ── Step B: SCP the inject file to VM ────────────────────────────
           scp -i ~/.ssh/deploy_key \
               -o StrictHostKeyChecking=no \
-              /tmp/toko_inject.env \
-              "${VM_USER}@${VM_HOST}:/tmp/toko_inject.env"
+              /tmp/deploy_gate_inject.env \
+              "${VM_USER}@${VM_HOST}:/tmp/deploy_gate_inject.env"
+          rm -f /tmp/deploy_gate_inject.env
 
-          # ── Step C: Run deploy + inject on VM ────────────────────────────
+          # ── Step C: Run atomic source update + fail-closed env lock on VM ─
           ssh -i ~/.ssh/deploy_key \
               -o StrictHostKeyChecking=no \
               -o ConnectTimeout=15 \
-              "${VM_USER}@${VM_HOST}" bash << 'ENDSSH'
-            set -e
+              "${VM_USER}@${VM_HOST}" \
+              "EXPECTED_SHA='${EXPECTED_SHA}' bash -s" << 'ENDSSH'
+            set -euo pipefail
             cd ~/JustTrades
 
-            # Capture current commit hash BEFORE pull for rollback
+            # Capture exact full 40-char commit hash and running image BEFORE update
+            PREV_FULL_HASH=$(git rev-parse HEAD)
             PREV_HASH=$(git rev-parse --short HEAD)
-            echo "PREV_HASH=${PREV_HASH}" > /tmp/deploy_state
-            echo "Pre-deploy commit: ${PREV_HASH}"
+            echo "PREV_FULL_HASH=${PREV_FULL_HASH}" > /tmp/deploy_state
+            echo "PREV_HASH=${PREV_HASH}" >> /tmp/deploy_state
+            echo "Pre-deploy commit: ${PREV_FULL_HASH}"
 
-            # Pull latest changes
-            git pull origin main
+            PREV_IMG=$(docker inspect -f '{{.Image}}' swing_trade_bot 2>/dev/null || true)
+            if [ -n "${PREV_IMG}" ]; then
+              docker tag "${PREV_IMG}" swing_trade_bot:rollback_prev || true
+            fi
 
+            # Deterministic tracked-source sync (preserve untracked runtime state, ML models, logs, and .env backups)
+            git fetch origin main
+            TARGET_FULL_HASH=$(git rev-parse origin/main)
+
+            # Block accidental deploy of pre-V7 baseline commit (uncommitted V7 working-tree guard)
+            if [ "${TARGET_FULL_HASH}" = "14f3257ecda8c25bb5a44f435dfc8161d6c29a98" ]; then
+              rm -f /tmp/deploy_gate_inject.env
+              echo "❌ DEPLOY BLOCKED: origin/main is still at pre-V7 baseline 14f3257ecda8c25bb5a44f435dfc8161d6c29a98."
+              echo "   V7 + Stage 1.1/1.2 changes have not yet been committed/pushed to origin/main."
+              exit 1
+            fi
+
+            if [ -n "${EXPECTED_SHA:-}" ] && [ "${TARGET_FULL_HASH}" != "${EXPECTED_SHA}" ]; then
+              rm -f /tmp/deploy_gate_inject.env
+              echo "❌ DEPLOY BLOCKED: origin/main (${TARGET_FULL_HASH}) != expected_commit_sha (${EXPECTED_SHA})."
+              exit 1
+            fi
+
+            git reset --hard origin/main
+
+            NEW_FULL_HASH=$(git rev-parse HEAD)
             NEW_HASH=$(git rev-parse --short HEAD)
+            echo "NEW_FULL_HASH=${NEW_FULL_HASH}" >> /tmp/deploy_state
             echo "NEW_HASH=${NEW_HASH}" >> /tmp/deploy_state
-            echo "Post-pull commit: ${NEW_HASH}"
+            echo "Post-sync commit: ${NEW_FULL_HASH}"
 
-            # Inject Tokocrypto vars from scp'd file into .env (upsert per key)
+            # Ensure persistent host runtime directories exist outside ephemeral container layers
+            mkdir -p data/json data/logs data/pid logs charts data_cache
+
+            # Backup existing .env before mutation, upsert credentials, and lock TRADING-DISABLED flags
+            if [ -s .env ]; then
+              cp -pf .env .env.pre_deploy.bak
+              chmod 600 .env.pre_deploy.bak
+            fi
+            touch .env
+            chmod 600 .env
             while IFS='=' read -r KEY VALUE; do
               KEY=$(echo "$KEY" | tr -d ' ')
               VALUE=$(echo "$VALUE" | tr -d ' ')
               [ -z "$KEY" ] && continue
+              if [[ "$KEY" == TOKOCRYPTO_API_* ]] && [ -z "$VALUE" ]; then
+                continue
+              fi
               sed -i "/^${KEY}=/d" .env 2>/dev/null || true
-              echo "${KEY}=${VALUE}" >> .env
-              echo "  ✅ ${KEY} injected"
-            done < /tmp/toko_inject.env
-            rm -f /tmp/toko_inject.env
-            sed -i "/^APP_ENV=/d" .env 2>/dev/null || true
-            echo "APP_ENV=production" >> .env
-            echo "Env injection complete (including APP_ENV=production)."
+              printf '%s=%s\n' "${KEY}" "${VALUE}" >> .env
+              echo "  ✅ ${KEY} updated"
+            done < /tmp/deploy_gate_inject.env
+            chmod 600 .env
+            rm -f /tmp/deploy_gate_inject.env
+
+            # Hard-verify all execution gates are strictly 0 (disabled) in .env.
+            for FLAG in ENABLE_SPOT ENABLE_FUTURES ENABLE_TOKO TOKO_PRODUCTION_ACTIVATION_UNLOCKED; do
+              if ! grep -qx "${FLAG}=0" .env || grep -qE "^${FLAG}=[^0]" .env; then
+                echo "❌ SAFETY GATE FAILURE: ${FLAG} is not strictly locked to 0 in .env"
+                exit 1
+              fi
+            done
+            echo "Trading-disabled safety gate verified in .env (all executors locked to 0)."
 
             # Rebuild and restart container
             docker compose down
             docker compose up -d --build
-            echo "Container restarted. Waiting for health check..."
+            echo "Container restarted in TRADING-DISABLED mode. Waiting for health check..."
           ENDSSH
 
       # ── 3. Health check ──────────────────────────────────────────────────
-      # Wait 2.5 minutes after container restart before checking.
       - name: Wait for container startup
         if: steps.window_check.outputs.safe == 'true' && steps.deploy.outcome == 'success'
         run: sleep 150
 
-      - name: Health check — container status
+      - name: Health check — container status & trading-disabled verification
         if: steps.window_check.outputs.safe == 'true' && steps.deploy.outcome == 'success'
         id: health_container
         env:
@@ -157,7 +208,6 @@ jobs:
           echo "docker compose ps output:"
           echo "$RESULT"
 
-          # Fail if container is Restarting or Exited
           if echo "$RESULT" | grep -qiE '"State"\s*:\s*"(restarting|exited|dead)"'; then
             echo "status=unhealthy" >> "$GITHUB_OUTPUT"
             echo "❌ Container is in a bad state (Restarting/Exited/Dead)"
@@ -166,10 +216,16 @@ jobs:
             echo "status=unhealthy" >> "$GITHUB_OUTPUT"
             echo "❌ Container is in a bad state"
             exit 1
-          else
-            echo "status=healthy" >> "$GITHUB_OUTPUT"
-            echo "✅ Container is Up"
           fi
+
+          # Verify inside live container environment that all executors & activation gates remain strictly disabled
+          ENV_CHECK=$(ssh -i ~/.ssh/deploy_key \
+                          -o StrictHostKeyChecking=no \
+                          "${VM_USER}@${VM_HOST}" \
+                      "docker exec swing_trade_bot python -c \"import os, sys; ok = all(os.environ.get(k, '').strip() == '0' for k in ('ENABLE_SPOT','ENABLE_FUTURES','ENABLE_TOKO','TOKO_PRODUCTION_ACTIVATION_UNLOCKED')); print('GATES_LOCKED_ZERO=' + str(ok)); sys.exit(0 if ok else 1)\"")
+          echo "$ENV_CHECK"
+          echo "status=healthy" >> "$GITHUB_OUTPUT"
+          echo "✅ Container is Up and all trading executors are confirmed DISABLED"
 
       - name: Health check — Supabase heartbeat
         if: >
@@ -181,7 +237,6 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
         run: |
-          # Fetch system_heartbeat row from Supabase REST API
           RESPONSE=$(curl -sf \
             -H "apikey: ${SUPABASE_SERVICE_KEY}" \
             -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
@@ -191,7 +246,6 @@ jobs:
 
           echo "Heartbeat response: ${RESPONSE}"
 
-          # Extract last_seen_at (ISO timestamp)
           LAST_SEEN=$(echo "$RESPONSE" | python3 -c "
           import sys, json
           data = json.load(sys.stdin)
@@ -204,15 +258,11 @@ jobs:
           if [ -z "$LAST_SEEN" ]; then
             echo "status=no_heartbeat" >> "$GITHUB_OUTPUT"
             echo "⚠️  No heartbeat row found — bot may not have run yet (acceptable on first deploy)"
-            # Not a hard failure — the bot hasn't cycled yet after restart
             exit 0
           fi
 
-          # Check if heartbeat was within the last 90 minutes
-          # (allows for up to one full hour cycle to complete post-restart)
           LAST_SEEN_EPOCH=$(python3 -c "
-          from datetime import datetime, timezone
-          import sys
+          from datetime import datetime
           raw = '${LAST_SEEN}'.replace('Z', '+00:00')
           dt = datetime.fromisoformat(raw)
           print(int(dt.timestamp()))
@@ -228,39 +278,96 @@ jobs:
           else
             echo "status=stale" >> "$GITHUB_OUTPUT"
             echo "⚠️  Heartbeat is stale (${AGE_MINUTES} min old) — bot may not be running"
-            # Stale heartbeat is a warning, not a hard rollback trigger.
-            # The bot cycles hourly; a stale heartbeat right after deploy is expected.
           fi
 
-      # ── 4. Rollback on hard failure ──────────────────────────────────────
-      # Only triggered if container health check explicitly marked unhealthy.
-      - name: Rollback — restore previous commit and rebuild
+      # ── 4. Rollback on hard failure (Clean Git Reset + Trading-Disabled Lock + Verification) ──
+      - name: Rollback — restore previous commit cleanly with trading disabled
         if: >
+          always() &&
           steps.window_check.outputs.safe == 'true' &&
-          steps.health_container.outputs.status == 'unhealthy'
+          (steps.health_container.outcome == 'failure' || steps.health_container.outputs.status == 'unhealthy')
         id: rollback
         env:
           VM_HOST: ${{ secrets.VM_HOST }}
           VM_USER: ${{ secrets.VM_USER }}
         run: |
-          echo "🔄 Starting rollback..."
+          echo "🔄 Starting deterministic trading-disabled rollback..."
           ssh -i ~/.ssh/deploy_key \
               -o StrictHostKeyChecking=no \
               "${VM_USER}@${VM_HOST}" \
           'bash -s' << 'REMOTE'
-            set -e
+            set -euo pipefail
             cd ~/JustTrades
 
-            # Read saved pre-deploy hash
-            PREV_HASH=$(grep PREV_HASH /tmp/deploy_state | cut -d= -f2)
-            echo "Rolling back to: ${PREV_HASH}"
+            # 1. Stop broken container immediately to prevent restart loops
+            docker compose down || true
 
-            git checkout "${PREV_HASH}" -- .
+            # 2. Read full 40-char pre-deploy commit hash
+            PREV_FULL_HASH=$(grep '^PREV_FULL_HASH=' /tmp/deploy_state | cut -d= -f2)
+            if [ -z "${PREV_FULL_HASH}" ]; then
+              echo "❌ Rollback failed: PREV_FULL_HASH missing from /tmp/deploy_state"
+              exit 1
+            fi
+            echo "Rolling back cleanly to commit: ${PREV_FULL_HASH}"
 
-            docker compose down
-            docker compose up -d --build
+            # 3. Restore exact tracked commit non-destructively (preserves .env, .env backups,
+            #    data/, logs/, charts/, data_cache/, trade_log*.json, and untracked ML models;
+            #    git reset --hard already removes any tracked files added in the failed commit)
+            git reset --hard "${PREV_FULL_HASH}"
+            mkdir -p data/json data/logs data/pid logs charts data_cache
 
-            echo "Rollback complete. Running on: $(git rev-parse --short HEAD)"
+            # 4. Re-lock .env to TRADING-DISABLED while container is stopped so :ro bind mount gets fresh inode
+            touch .env
+            chmod 600 .env
+            for KV in \
+              "APP_ENV=production" \
+              "ENABLE_SPOT=0" \
+              "ENABLE_FUTURES=0" \
+              "ENABLE_TOKO=0" \
+              "TOKO_PRODUCTION_ACTIVATION_UNLOCKED=0"; do
+              K="${KV%%=*}"
+              sed -i "/^${K}=/d" .env 2>/dev/null || true
+              printf '%s=%s\n' "${K}" "${KV#*=}" >> .env
+            done
+            chmod 600 .env
+
+            # 5. Rebuild and start container with explicit trading-disabled env overrides
+            ENABLE_SPOT=0 ENABLE_FUTURES=0 ENABLE_TOKO=0 TOKO_PRODUCTION_ACTIVATION_UNLOCKED=0 \
+              docker compose up -d --build
+
+            sleep 15
+
+            # 6. Mandatory post-rollback verification (tracked Git cleanliness, env gates, container health)
+            ACTUAL_HASH=$(git rev-parse HEAD)
+            TRACKED_DIRTY=$(git status --porcelain --untracked-files=no)
+            if [ "${ACTUAL_HASH}" != "${PREV_FULL_HASH}" ] || [ -n "${TRACKED_DIRTY}" ]; then
+              echo "❌ Rollback Git state verification failed: HEAD=${ACTUAL_HASH}, tracked_dirty='${TRACKED_DIRTY}'"
+              exit 1
+            fi
+            UNTRACKED_KEPT=$(git status --porcelain | grep '^??' || true)
+            if [ -n "${UNTRACKED_KEPT}" ]; then
+              echo "ℹ️ Preserved untracked runtime/operator files during rollback:"
+              echo "${UNTRACKED_KEPT}"
+            fi
+
+            for FLAG in ENABLE_SPOT ENABLE_FUTURES ENABLE_TOKO TOKO_PRODUCTION_ACTIVATION_UNLOCKED; do
+              if ! grep -qx "${FLAG}=0" .env || grep -qE "^${FLAG}=[^0]" .env; then
+                echo "❌ Rollback safety verification failed: ${FLAG} is not locked to 0 in .env"
+                exit 1
+              fi
+            done
+
+            PS_OUT=$(docker compose ps --format json 2>/dev/null || docker compose ps)
+            echo "Post-rollback docker compose ps:"
+            echo "${PS_OUT}"
+            if echo "${PS_OUT}" | grep -qiE '"State"\s*:\s*"(restarting|exited|dead)"|Restarting|Exited|Exit \('; then
+              echo "❌ Rollback container health verification failed"
+              exit 1
+            fi
+
+            docker exec swing_trade_bot python -c "import os, sys; ok = all(os.environ.get(k, '').strip() == '0' for k in ('ENABLE_SPOT','ENABLE_FUTURES','ENABLE_TOKO','TOKO_PRODUCTION_ACTIVATION_UNLOCKED')); assert ok, 'Executor flag enabled after rollback!'"
+
+            echo "✅ Verified rollback complete on $(git rev-parse --short HEAD) (clean tracked tree, runtime data preserved, all executors DISABLED)."
           REMOTE
 
       # ── 5. Telegram notifications ────────────────────────────────────────
@@ -280,9 +387,10 @@ jobs:
                         "${VM_USER}@${VM_HOST}" \
                     "cd ~/JustTrades && git rev-parse --short HEAD" 2>/dev/null || echo "unknown")
 
-          MESSAGE="✅ Deploy berhasil ke commit ${NEW_HASH}
+          MESSAGE="✅ Deploy berhasil (TRADING DISABLED) ke commit ${NEW_HASH}
           Repo: ${{ github.repository }}
           Branch: ${{ github.ref_name }}
+          Flags: ENABLE_SPOT=0, ENABLE_FUTURES=0, ENABLE_TOKO=0
           Pushed by: ${{ github.actor }}"
 
           curl -s -X POST \
@@ -292,8 +400,9 @@ jobs:
 
       - name: Notify Telegram — rollback triggered
         if: >
+          always() &&
           steps.window_check.outputs.safe == 'true' &&
-          steps.health_container.outputs.status == 'unhealthy'
+          (steps.health_container.outcome == 'failure' || steps.health_container.outputs.status == 'unhealthy')
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -303,12 +412,12 @@ jobs:
           PREV_HASH=$(ssh -i ~/.ssh/deploy_key \
                          -o StrictHostKeyChecking=no \
                          "${VM_USER}@${VM_HOST}" \
-                     "grep PREV_HASH /tmp/deploy_state | cut -d= -f2" 2>/dev/null || echo "unknown")
+                     "grep '^PREV_HASH=' /tmp/deploy_state | cut -d= -f2" 2>/dev/null || echo "unknown")
 
-          MESSAGE="⚠️ Deploy GAGAL — sudah di-rollback ke commit ${PREV_HASH}
+          MESSAGE="⚠️ Deploy GAGAL — rollback ke commit ${PREV_HASH} (TRADING DISABLED dipertahankan)
           Repo: ${{ github.repository }}
           Branch: ${{ github.ref_name }}
-          Triggered by push dari: ${{ github.actor }}
+          Triggered by: ${{ github.actor }}
           Cek GitHub Actions untuk detail error."
 
           curl -s -X POST \

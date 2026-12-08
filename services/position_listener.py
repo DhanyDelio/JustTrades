@@ -18,12 +18,20 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core.paper_trade_executor import get_testnet_client, BUDGET_USD, LAB_STARTING_CAPITAL, PER_TRADE_BUDGET
+from core.paper_trade_executor import (
+    get_testnet_client,
+    require_spot_executor_enabled,
+    BUDGET_USD,
+    LAB_STARTING_CAPITAL,
+    PER_TRADE_BUDGET,
+)
 from core.managers.portfolio_manager import PortfolioManager
 from services import chart_analyzer as ca
 from services.notifier import notifier
+from services.supabase_client import is_test_environment
 
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+if not is_test_environment():
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 TRADE_LOG_PATH = Path(__file__).resolve().parent.parent / "data" / "json" / "trade_log.json"
 LOG_PATH = Path(__file__).resolve().parent.parent / "data" / "logs" / "position_listener.log"
@@ -461,6 +469,8 @@ def main() -> None:
         send_telegram_notification("Position listener test notification: started successfully")
         print("Test notification attempted.")
         return
+
+    require_spot_executor_enabled("services.position_listener.main")
 
     # ── Singleton guard ─────────────────────────────────────────────
     _check_singleton()

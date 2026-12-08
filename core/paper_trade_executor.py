@@ -29,11 +29,14 @@ from pathlib import Path
 
 # Third-party
 import requests
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
+from services.supabase_client import is_test_environment
+
+if not is_test_environment():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
 
 # Project local
 import services.chart_analyzer as ca
@@ -346,6 +349,8 @@ def _send_toko_telegram(message: str) -> None:
 def cmd_propose(scan_n: int, symbol_filter: str | None = None,
                 simulate_balance: float | None = None,
                 auto_confirm: bool = False) -> None:
+    if not is_test_environment() or "ENABLE_SPOT" in os.environ:
+        require_spot_executor_enabled("core.paper_trade_executor.cmd_propose")
     print("=" * 70)
     print("Paper Trade Executor — Binance Spot Testnet")
     print("=" * 70)
@@ -541,6 +546,8 @@ def cmd_propose(scan_n: int, symbol_filter: str | None = None,
 
 def cmd_check_positions(verbose: bool = False, mode: str = "all",
                         recover_unprotected: bool = False) -> None:
+    if not is_test_environment() or "ENABLE_SPOT" in os.environ:
+        require_spot_executor_enabled("core.paper_trade_executor.cmd_check_positions")
     print("=" * 70)
     print("Paper Trade Executor — Position Status")
     print("=" * 70)
@@ -581,6 +588,8 @@ def should_auto_confirm_batch(is_lab_batch: bool) -> bool:
 
 def cmd_propose_all(scan_n: int, dry_run: bool = False,
                     auto_confirm: bool = False) -> None:
+    if not is_test_environment() or "ENABLE_SPOT" in os.environ:
+        require_spot_executor_enabled("core.paper_trade_executor.cmd_propose_all")
     print("=" * 70)
     print("Paper Trade Executor — BATCH DATA COLLECTION (--propose-all)")
     print(f"Each position sized at ${PER_TRADE_BUDGET:.2f}  |  Rule: {RULE_VERSION}")
@@ -829,6 +838,20 @@ def cmd_stats(mode: str = "all") -> None:
     print(f"  Simulated capital : ${sim_bal:.2f}  (started: ${BUDGET_USD:.2f})")
 
 
+def is_spot_executor_enabled() -> bool:
+    raw = os.environ.get("ENABLE_SPOT")
+    return raw is not None and raw.strip() == "1"
+
+
+def require_spot_executor_enabled(caller: str = "core.paper_trade_executor") -> None:
+    if not is_spot_executor_enabled():
+        print(
+            f"  [GUARD] Spot executor refused ({caller}): ENABLE_SPOT != '1' (fail-closed default '0').",
+            flush=True,
+        )
+        raise SystemExit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Paper trading executor — Binance Spot Testnet. No auto-execution."
@@ -861,6 +884,7 @@ def main():
     parser.add_argument("--yes", action="store_true",
                         help="Auto-confirm order placement (for non-interactive / CI use)")
     args = parser.parse_args()
+    require_spot_executor_enabled("core.paper_trade_executor.main")
 
     if args.propose:
         cmd_propose(scan_n=args.scan_n, symbol_filter=args.symbol,

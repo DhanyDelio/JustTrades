@@ -43,14 +43,17 @@ from pathlib import Path
 
 import requests
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
 # Root resolution boilerplate for CLI wrapper
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from services.supabase_client import is_test_environment
+
+if not is_test_environment():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+
 from services import chart_analyzer as ca
 
 # Pure math helpers — extracted to dedicated module (Tahap 1 refactor)
@@ -575,6 +578,8 @@ def cmd_propose_futures(
     side_filter:   str | None = None,
     auto_confirm:  bool = False,
 ) -> None:
+    if not is_test_environment() or "ENABLE_FUTURES" in os.environ:
+        require_futures_executor_enabled("core.futures_trade_executor.cmd_propose_futures")
     print("=" * 70)
     print("Futures Trade Executor — Binance Futures Testnet")
     print(f"Leverage: {LEVERAGE}x  |  Margin: {MARGIN_MODE}  |  Rule: {RULE_VERSION}")
@@ -704,6 +709,8 @@ def cmd_propose_multi_futures(
     Candidates that fail exchange constraints are skipped with a report
     at the end — they do not abort the whole batch.
     """
+    if not is_test_environment() or "ENABLE_FUTURES" in os.environ:
+        require_futures_executor_enabled("core.futures_trade_executor.cmd_propose_multi_futures")
     print("=" * 70)
     print("Futures Trade Executor — BATCH PROPOSAL (--propose-multi)")
     print(f"Leverage: {LEVERAGE}x  |  Margin: {MARGIN_MODE}  |  Rule: {RULE_VERSION}")
@@ -861,6 +868,8 @@ def cmd_propose_multi_futures(
 
 
 def cmd_check_futures(verbose: bool = False) -> None:
+    if not is_test_environment() or "ENABLE_FUTURES" in os.environ:
+        require_futures_executor_enabled("core.futures_trade_executor.cmd_check_futures")
     print("=" * 70)
     print("Futures Trade Executor — Position Status")
     print("=" * 70)
@@ -885,6 +894,20 @@ def cmd_check_futures(verbose: bool = False) -> None:
 # ---------------------------------------------------------------------------
 # 15. MAIN
 # ---------------------------------------------------------------------------
+
+def is_futures_executor_enabled() -> bool:
+    raw = os.environ.get("ENABLE_FUTURES")
+    return raw is not None and raw.strip() == "1"
+
+
+def require_futures_executor_enabled(caller: str = "core.futures_trade_executor") -> None:
+    if not is_futures_executor_enabled():
+        print(
+            f"  [GUARD] Futures executor refused ({caller}): ENABLE_FUTURES != '1' (fail-closed default '0').",
+            flush=True,
+        )
+        raise SystemExit(1)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -911,6 +934,7 @@ def main() -> None:
     parser.add_argument("--no-yes",    action="store_true",
                         help="Disable auto-confirm — require interactive 'y' confirmation")
     args = parser.parse_args()
+    require_futures_executor_enabled("core.futures_trade_executor.main")
 
     auto_confirm = args.yes and not args.no_yes
 
